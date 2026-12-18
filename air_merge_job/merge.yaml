@@ -28,5 +28,4 @@ command: |-
     --adapter /Volumes/main/mshtelma/data/gpt_oss_lora_merge/cuad-r128-adapter \
     --method mr \
     --output /Volumes/main/mshtelma/data/gpt_oss_lora_merge/cuad-r128-mr \
-    --uc-model main.mshtelma.gpt_oss_120b_cuad_r128_mr \
-    --endpoint gpt-oss-120b-cuad-r128-mr
+
