@@ -307,6 +307,7 @@ parser.add_argument("--port", type=int)
 parser.add_argument("--max-model-len", type=int)
 parser.add_argument("--enable-lora", action="store_true")
 parser.add_argument("--lora-modules", nargs="*", default=[])
+parser.add_argument("--lora-target-modules", nargs="*")
 args = parser.parse_args()
 assert Path(args.model, "config.json").is_file() and os.environ["VLLM_USE_FLASHINFER_SAMPLER"] == "0"
 adapters = dict(module.split("=", 1) for module in args.lora_modules)

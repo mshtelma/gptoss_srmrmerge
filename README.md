@@ -54,11 +54,14 @@ The differences among the live adapter and its merges are within the test's 95% 
   serve a merge that the job saved.
 - [`notebook/serve_live.ipynb`](notebook/serve_live.ipynb): serves the base model with the adapter applied live by
   vLLM 0.35, checks it on the notebook's GPU, then registers and serves it.
+- [`notebook/serve_live_self_contained.ipynb`](notebook/serve_live_self_contained.ipynb): does the same with all of
+  its code in its cells. Import the one file into any workspace: it needs no clone of this repository.
 - [`yaml/merge.yaml`](yaml/merge.yaml): an AI Runtime job that merges and saves.
-- [`tests/`](tests/): CPU tests on tiny synthetic checkpoints, including runs of both notebooks.
+- [`tests/`](tests/): CPU tests on tiny synthetic checkpoints, including runs of the notebooks.
 
-The notebooks and the job all run the package from this repository. For the merge notebook and the job, the
-Databricks AI environment has everything they need, so they install nothing. The live notebook installs vLLM 0.35.
+The notebooks and the job run the package from this repository, except the self-contained notebook, which needs only
+vLLM and MLflow. For the merge notebook and the job, the Databricks AI environment has everything they need, so they
+install nothing. The live notebooks install vLLM 0.35.
 
 ## Use it
 
@@ -189,6 +192,14 @@ Before registering, the notebook starts vLLM on its own GPU with the endpoint's 
 sends one full batch: `4 Max requests at once` requests of 1,024 + 256 tokens at once. A KV cache or batch the GPU
 cannot hold fails there, not on the endpoint.
 
+**Without this repository.** [`notebook/serve_live_self_contained.ipynb`](notebook/serve_live_self_contained.ipynb) runs
+the same steps from one file, every step's code in its own cell, and installs only vLLM 0.35 and MLflow. Its widgets are
+the same, with two differences. `6 Endpoint GPU` has no `auto`: it defaults to `GPU_XLARGE`, and the notebook prints a
+memory estimate for the GPU chosen. `5 KV cache GiB` set to `auto` lets vLLM size the cache from what is free of 95% of
+the GPU: on one H100, for a rank-128 adapter of attention only, that was 7.1 GiB, about 103,000 tokens. The notebook
+reads the adapter's ranks from the shapes of its factors. When the adapter adapts only attention, the command also has
+`--lora-target-modules qkv_proj o_proj`, so vLLM keeps no LoRA buffers for the experts.
+
 **What one H100 endpoint holds.** These numbers come from a `GPU_XLARGE` endpoint running the vLLM command of the
 notebook's defaults, measured with [AIPerf](https://docs.nvidia.com/nim/benchmarking/llm/latest/index.html) from a
 notebook in the same region. Each request had a different 1,091-token prompt and exactly 256 generated tokens, and was
@@ -217,8 +228,9 @@ python -m unittest discover -s tests  # CPU, tiny synthetic checkpoints, under t
 ruff check . && ruff format --check .
 ```
 
-The tests run both notebooks on the CPU, the live one against a stand-in vLLM server, and check the job's command
-against the command line. They also check that
+The tests run the notebooks on the CPU, the live ones against a stand-in vLLM server, and check the job's command
+against the command line. The self-contained notebook runs from a folder outside the repository, and must not import
+the package. They also check that
 `reference_mxfp4.py` and `reference_matched.py` are byte-identical to the research merger they were copied from,
 using the hashes in `gpt_oss_merge/provenance.json`.
 
@@ -234,3 +246,9 @@ the job's saved merge and served it on a new endpoint, which answered.
 above from a volume. With `4 Max requests at once` at 32 and the later settings empty, it installed vLLM 0.35, checked
 every route and served a batch of 32, then stopped. With 64, it checked a batch of 64, registered the version and
 served it on a new endpoint, where the base model and the adapter each answered, in 29 minutes in all.
+
+`notebook/serve_live_self_contained.ipynb` ran the same way, imported as one file into a workspace folder outside any
+repository. With the adapter above, 64 requests at once and a 6.5 GiB KV cache, it loaded in 67.4 GiB, checked a batch
+of 64, registered a version and served it on a new endpoint. There the base model and the adapter each answered, also
+through the OpenAI client and streamed, in 29 minutes in all. With an attention-only copy of that adapter, 32 requests
+at once and `auto`, it loaded in 66.3 GiB, checked a batch of 32 and stopped, in 7 minutes.
