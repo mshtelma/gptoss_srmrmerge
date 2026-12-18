@@ -21,13 +21,14 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import requests
 from transformers import AutoTokenizer
 
 from .adapter import LoraAdapter, link_or_copy, write_vllm_adapter
+from .checkpoints import GIB
 
-GIB = 1024**3
 VLLM_LORA_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)  # the values vLLM accepts for --max-lora-rank
 HARMONY_VOCAB_URL = "https://openaipublic.blob.core.windows.net/encodings/"
 HARMONY_VOCAB_FILES = ("o200k_base.tiktoken", "cl100k_base.tiktoken")
@@ -340,6 +341,7 @@ class VllmServer:
                 return
             except subprocess.TimeoutExpired:
                 continue
+        print(f"vLLM (process group {self.process.pid}) did not exit; it may still hold GPU memory", flush=True)
 
     def log_tail(self, lines: int = 40) -> str:
         """Return the log's distinct errors, of which the first is usually the cause, and its end."""
@@ -352,14 +354,30 @@ class VllmServer:
         return "\n".join([*summary, *log[-lines:]])
 
 
-def chat(url: str, prompt: str, *, model: str | None = None, max_tokens: int = 1024, headers=None, **extra) -> str:
-    """Send one user message to an OpenAI-style chat route and return the answer."""
+class HttpError(RuntimeError):
+    """An HTTP error response from a server or an endpoint, with its status code."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def chat(
+    url: str,
+    prompt: str,
+    *,
+    model: str | None = None,
+    max_tokens: int = 1024,
+    headers: dict[str, str] | None = None,
+    **extra: Any,
+) -> str:
+    """Send one user message to an OpenAI-style chat route and return the answer; raise ``HttpError`` on failure."""
     body = {"messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens, **extra}
     if model:
         body["model"] = model
     response = requests.post(url, json=body, headers=headers, timeout=600)
     if not response.ok:
-        raise RuntimeError(f"HTTP {response.status_code} from {url}: {response.text[:500]}")
+        raise HttpError(response.status_code, f"HTTP {response.status_code} from {url}: {response.text[:500]}")
     return answer(response.json()["choices"][0]["message"])
 
 
@@ -403,7 +421,7 @@ def _completion(server: VllmServer, model: str, prompt: list[int], **params) -> 
         f"{server.url}/v1/completions", json={"model": model, "prompt": prompt, "temperature": 0, **params}, timeout=900
     )
     if not response.ok:
-        raise RuntimeError(f"HTTP {response.status_code}: {response.text[:500]}")
+        raise HttpError(response.status_code, f"HTTP {response.status_code}: {response.text[:500]}")
     return response.json()
 
 

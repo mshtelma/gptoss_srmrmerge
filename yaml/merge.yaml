@@ -1,0 +1,30 @@
+# Merge a LoRA adapter into GPT-OSS on one H100, and save the merged model to a volume.
+# From this folder: databricks air run --file merge.yaml -p <profile>
+# To serve the saved merge, run ../notebook/merge.ipynb on serverless GPU compute with "0 Saved merge" set to
+# --output: it registers the merge in Unity Catalog and creates the endpoint. Custom LLM Serving does not start a
+# Python environment packed in an AI Runtime job, so this job does not register.
+experiment_name: gpt-oss-lora-merge
+compute:
+  accelerator_type: GPU_1xH100
+  num_accelerators: 1
+# The Databricks AI environment has what merging needs: PyTorch, safetensors and huggingface_hub.
+environment:
+  version: databricks_ai_v6
+# Uploads the package from the repository root. The job runs it from source, as the notebook does.
+code_source:
+  root_path: ..
+  include_paths:
+    - gpt_oss_merge
+max_retries: 0
+timeout_minutes: 120
+env_variables:
+  HF_HUB_DISABLE_PROGRESS_BARS: "1"
+# --base and --adapter each take a /Volumes or local directory, a Hugging Face repo id (pin it with --base-revision),
+# or an MLflow artifact URI. --method is mr, sr, bf16, fp8 or fp8-mr. See the README.
+command: |-
+  cd "$CODE_SOURCE_PATH"
+  python -m gpt_oss_merge \
+    --base openai/gpt-oss-120b \
+    --adapter /Volumes/main/mshtelma/data/gpt_oss_lora_merge/cuad-r128-adapter \
+    --method mr \
+    --output /Volumes/main/mshtelma/data/gpt_oss_lora_merge/cuad-r128-mr

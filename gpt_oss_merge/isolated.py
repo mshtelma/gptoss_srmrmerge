@@ -15,10 +15,14 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, TypeVar
+
+T = TypeVar("T")
 
 
-def call(function, *args, **kwargs):
+def call(function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     """Return ``function(*args, **kwargs)`` run in a fresh Python process; what it prints appears here as it runs.
 
     The function must be importable, its arguments and result picklable. An exception it raises is raised here, with
@@ -28,18 +32,18 @@ def call(function, *args, **kwargs):
         task, outcome = Path(directory, "task.pickle"), Path(directory, "outcome.pickle")
         task.write_bytes(pickle.dumps((function, args, kwargs)))
         env = {**os.environ, "PYTHONPATH": os.pathsep.join(path for path in sys.path if path)}
-        process = subprocess.Popen(
+        with subprocess.Popen(
             [sys.executable, "-u", "-m", __name__, str(task), str(outcome)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", env=env,
-        )  # fmt: skip
-        try:
-            for line in process.stdout:
-                print(line, end="", flush=True)
-            process.wait()
-        finally:
-            if process.poll() is None:  # the cell was interrupted: stop the work
-                process.terminate()
+        ) as process:  # fmt: skip
+            try:
+                for line in process.stdout:
+                    print(line, end="", flush=True)
                 process.wait()
+            finally:
+                if process.poll() is None:  # the cell was interrupted: stop the work
+                    process.terminate()
+                    process.wait()
         if not outcome.exists():
             raise RuntimeError(f"The process running {function.__name__} exited with code {process.returncode}")
         kind, value = pickle.loads(outcome.read_bytes())
@@ -64,13 +68,16 @@ def _run(task: Path, outcome: Path) -> None:
     function, args, kwargs = pickle.loads(task.read_bytes())
     try:
         result = ("result", function(*args, **kwargs))
-    except BaseException as error:  # noqa: BLE001  report every failure to the parent
+    except BaseException as error:  # report every failure to the parent
         result = ("error", (error, traceback.format_exc()))
     try:
         data = pickle.dumps(result)
     except Exception:  # an exception or result that cannot be pickled
-        error = result[1][0] if result[0] == "error" else TypeError("The result cannot be pickled")
-        data = pickle.dumps(("error", (RuntimeError(f"{type(error).__name__}: {error}"), traceback.format_exc())))
+        if result[0] == "error":
+            error, trace = result[1]  # keep the child's traceback of the error itself
+        else:
+            error, trace = TypeError("The result cannot be pickled"), traceback.format_exc()
+        data = pickle.dumps(("error", (RuntimeError(f"{type(error).__name__}: {error}"), trace)))
     outcome.write_bytes(data)
 
 

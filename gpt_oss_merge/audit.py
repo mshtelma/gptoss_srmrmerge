@@ -19,23 +19,24 @@ import torch
 
 from . import export, fp8
 from . import reference_mxfp4 as mx
-from .adapter import LoraAdapter
+from .adapter import LoraAdapter, LoraTarget
 from .arithmetic import (
     BOUNDED,
     BOUNDED_NOTE,
     GROUP,
+    LOW_RETAINED,
+    decode_expert,
     exact_float32,
     expert_update,
     expert_variates,
     merge_attention,
     merge_bf16,
     merge_fp8,
+    projection_and_noise,
     round_mxfp4,
 )
-from .checkpoints import read_bytes, read_index, sha256_file, to_bytes, to_tensor
+from .checkpoints import GIB, TensorInfo, read_bytes, read_expert_tensor, read_index, sha256_file, to_bytes, to_tensor
 from .records import EXPERT_LOG, completed_merge
-
-GIB = 1024**3
 
 
 def audit_merge(
@@ -136,11 +137,9 @@ def _reconciles(log: list[dict], stats: dict) -> bool:
         lines = [line for line in log if kind == "experts" or line["projection"] == kind]
         if kind not in stats or not lines:
             continue
-        dot, delta_squared, served_squared = (
-            sum(line[k] for line in lines) for k in ("dot", "delta_squared", "served_squared")
+        projection, noise = projection_and_noise(
+            *(sum(line[k] for line in lines) for k in ("dot", "delta_squared", "served_squared"))
         )
-        projection = dot / delta_squared
-        noise = math.sqrt(max(0.0, served_squared / delta_squared - projection**2))
         expected = stats[kind]
         if not (math.isclose(projection, expected["retained_projection"], rel_tol=1e-6, abs_tol=1e-9)
                 and math.isclose(noise, expected["noise_to_update"], rel_tol=1e-6, abs_tol=1e-9)):  # fmt: skip
@@ -148,21 +147,31 @@ def _reconciles(log: list[dict], stats: dict) -> bool:
     return True
 
 
-def _recompute(target, method, base_dir, base, path, output, adapter, chooser, device, sr_seed) -> bool:
-    """Return whether one target's bytes in the output equal a fresh merge of that target."""
+def _recompute(
+    target: LoraTarget,
+    method: str,
+    base_dir: Path,
+    base: dict[str, TensorInfo],
+    path: Path,
+    output: dict[str, TensorInfo],
+    adapter: LoraAdapter,
+    chooser: random.Random,
+    device: str,
+    sr_seed: int | None,
+) -> bool:
+    """Return whether one target's bytes in the output equal a fresh merge of that target (one expert for experts)."""
     a, b = adapter.load(target)
     if target.kind == "attention":
         weight = to_tensor(read_bytes(base_dir, base[target.weight]), base[target.weight]).to(device)
         merged, _ = merge_attention(weight, a.to(device, torch.float32), b.to(device, torch.float32), target.scale)
         return to_bytes(merged) == read_bytes(path, output[target.weight])
-    info, scales_info = base[target.weight], base[target.weight.removesuffix("_blocks") + "_scales"]
+    info = base[target.weight]
     experts, rows = info.shape[:2]
     columns = info.size * 2 // (experts * rows)
     expert = chooser.randrange(experts)
-    packed = to_tensor(read_bytes(base_dir, info), info).reshape(experts, rows, columns // 2)[expert]
-    block_scales = to_tensor(read_bytes(base_dir, scales_info), scales_info).reshape(experts, rows, -1)[expert]
-    base_rows = mx.pack_mxfp4_rows(packed.to(device), block_scales.to(device), GROUP)
-    original = mx.dequantize_mxfp4_rows(base_rows, GROUP).float()
+    packed, block_scales = read_expert_tensor(base_dir, base, target.weight)
+    block_scales = block_scales[expert]
+    base_rows, original = decode_expert(packed[expert], block_scales, device)
     delta = expert_update(target, a, b, expert, device)
     if method in ("mr", "sr"):
         variates = None
@@ -187,6 +196,7 @@ def _recompute(target, method, base_dir, base, path, output, adapter, chooser, d
 
 
 def print_audit(report: dict) -> None:
+    """Print the report ``audit_merge`` returns."""
     stats = report["stats"]
     print(f"Audit of {report['path']} ({report['method']}: {report['experts']})")
     print(f"  Coverage: {report['attention_targets']} attention weights and {report['expert_targets']} expert tensors, "
@@ -203,7 +213,7 @@ def print_audit(report: dict) -> None:
                     line += f", {stats['unmatched_rows']} unmatched rows"
             print(line)
     retained = stats.get("experts", {}).get("retained_projection", 1.0)
-    if report["method"] in BOUNDED and retained < 0.9:
+    if report["method"] in BOUNDED and retained < LOW_RETAINED:
         print(f"  Note: only {retained:.0%} of the expert update survives. {BOUNDED_NOTE}")
     if "fp8_error_vs_bf16" in stats:
         print(f"  FP8 rounding error relative to the BF16 merge: {stats['fp8_error_vs_bf16']:.2%} RMS; "

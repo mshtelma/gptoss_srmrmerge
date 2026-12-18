@@ -41,7 +41,7 @@ The differences among the live adapter and its merges are within the test's 95% 
 
 ## What is here
 
-- [`gpt_oss_merge/`](gpt_oss_merge/): the package, which is the source of the wheel.
+- [`gpt_oss_merge/`](gpt_oss_merge/): the package.
   - `api` holds the steps below, and `cli` the command line.
   - `checkpoints` finds, downloads and copies checkpoints, and `adapter` reads PEFT adapters.
   - `merge` and `arithmetic` do the merge itself, and `export` the BF16 and FP8 merges.
@@ -49,12 +49,13 @@ The differences among the live adapter and its merges are within the test's 95% 
   - `serving` builds the vLLM command and the serving bundle, and `deploy` registers in Unity Catalog and creates
     Custom LLM Serving endpoints.
   - `selfcheck` runs numerical checks on the GPU, and `isolated` runs GPU work in child processes.
-- [`air_merge_job/`](air_merge_job/): a self-contained folder that holds:
-  - the wheel `gpt_oss_merge-0.1.0-py3-none-any.whl`;
-  - `merge.yaml`, an AI Runtime job;
-  - `merge.ipynb`, a notebook that runs the same steps with the same wheel;
-  - its own README.
-- [`tests/`](tests/): CPU tests on tiny synthetic checkpoints.
+- [`notebook/merge.ipynb`](notebook/merge.ipynb): merges, saves, registers and serves. It can also register and
+  serve a merge that the job saved.
+- [`yaml/merge.yaml`](yaml/merge.yaml): an AI Runtime job that merges and saves.
+- [`tests/`](tests/): CPU tests on tiny synthetic checkpoints, including a run of the notebook.
+
+The notebook and the job both run the package from this repository. The Databricks AI environment has everything it
+needs, so neither installs anything.
 
 ## Use it
 
@@ -66,40 +67,99 @@ inputs = gpt_oss_merge.load("openai/gpt-oss-120b", "/Volumes/main/models/adapter
 inputs.compare()  # optional: how much of this adapter's update each method keeps
 merged = inputs.merge("mr")  # mr, sr, bf16, fp8 or fp8-mr; audited after merging
 merged.save("/Volumes/main/models/merged-mr")  # every file checked against its SHA-256
+# In a serverless GPU notebook, for this merge or a saved one:
+merged = gpt_oss_merge.load_merged("/Volumes/main/models/merged-mr")
 model = merged.register("main.models.gpt_oss_120b_mr")  # a version Custom LLM Serving can serve
 model.deploy("gpt-oss-120b-mr")  # creates or updates the endpoint, and waits until it answers
 ```
 
 The base and the adapter can each be a Hugging Face repo id, a local or `/Volumes` directory, or an MLflow artifact
-URI. The same steps run from the command line, which the wheel also installs as `gpt-oss-merge`:
+URI. The same steps run from the command line:
 
 ```bash
 python -m gpt_oss_merge --base openai/gpt-oss-120b --adapter /Volumes/main/models/adapter \
-    --method mr --output /Volumes/main/models/merged-mr \
+    --method mr --output /Volumes/main/models/merged-mr
+python -m gpt_oss_merge --merged /Volumes/main/models/merged-mr \
     --uc-model main.models.gpt_oss_120b_mr --endpoint gpt-oss-120b-mr
 ```
 
-On Databricks, run them as the AI Runtime job, `cd air_merge_job && databricks air run --file merge.yaml -p
-<profile>`, or as the notebook `air_merge_job/merge.ipynb` on serverless GPU compute. First, edit the example paths
-in `merge.yaml` and the notebook's defaults. Registering packs the running Python environment into the model
-version, and the endpoint runs vLLM from it, so registering needs serverless compute. The details are in
-[`air_merge_job/README.md`](air_merge_job/README.md).
+The second command registers and serves the saved merge without merging again. `pip install .` also installs the
+command as `gpt-oss-merge`, and `uv build --wheel` builds a wheel.
 
-Merging needs PyTorch, safetensors and `huggingface_hub`. The Databricks AI environment has them, so the job and the
-notebook install the wheel with `--no-deps`. The `serving` and `databricks` extras list what serving and deployment
-use.
+## On Databricks
 
-## Tests and the wheel
+**Merge with the job.** First edit the paths in the job's command. Then, from the `yaml` folder of a local clone:
 
 ```bash
-python -m unittest discover -s tests                 # CPU, tiny synthetic checkpoints, under a minute
-uv build --wheel && cp dist/*.whl air_merge_job/     # after changing the package
+databricks air run --file merge.yaml -p <profile>
 ```
 
-The tests check that the wheel in `air_merge_job/` holds this source. They also check that `reference_mxfp4.py` and
-`reference_matched.py` are byte-identical to the research merger they were copied from, using the hashes recorded in
-`provenance.json`.
+The job uploads `gpt_oss_merge/`, merges on one H100, checks the merge and saves it to the volume.
 
-On Databricks, `merge.yaml` and `merge.ipynb` each merged the contract-clause adapter into GPT-OSS 120B on one H100,
-in about 12 minutes. The merges were byte-identical in every file across four runs: the job and the notebook, on an
-AWS and an Azure workspace, with the base from a volume or from Hugging Face.
+**Register and serve with the notebook.**
+1. Clone this repository into the workspace as a Git folder.
+2. Open `notebook/merge.ipynb`, and run it on serverless GPU compute with one H100 and the AI environment
+   (`AI v6`). It is set up for that.
+3. Set `0 Saved merge` to the job's `--output` folder to register and serve that merge. Leave it empty to merge in the
+   notebook as well.
+
+Registering packs the running Python environment into the model version, and the endpoint runs vLLM from it.
+Custom LLM Serving starts an environment packed in a serverless notebook, but not one packed in an AI Runtime job. A
+version registered in a job had the same files and entrypoint, but its container restarted every few minutes
+without starting vLLM. So the package refuses to register inside a job.
+
+The settings, by the notebook's widget number and the command line's flag:
+
+- **`--base`, `--adapter`** (`1`, `2`): each a `/Volumes` or local directory, a Hugging Face repo id such as
+  `openai/gpt-oss-120b` (pin it with `--base-revision`), or an MLflow artifact URI. Volume inputs are copied to
+  local disk first, and the others downloaded.
+- **`--method`** (`3`): `mr` (the default) or `sr` keep the base's MXFP4 experts, 61 GiB for GPT-OSS 120B, which fits
+  one endpoint GPU. `bf16`, `fp8` and `fp8-mr` write larger models.
+- **`--output`** (`4`): the volume directory for the merged model. It is a Hugging Face model directory with two
+  extra files:
+  - `merge.json`, which records the inputs, every target, the statistics and every file's SHA-256;
+  - `.complete`, which is written last.
+
+  A rerun copies only what is missing, and stops if the folder holds a different merge.
+- **`--merged`** (`0`): a saved merge to start from, instead of the base and the adapter.
+- **`--uc-model`** (`5`): registers the merge as a new version of `catalog.schema.model`. The version runs vLLM on
+  port 8080.
+- **`--endpoint`** (`6`): creates the Custom LLM Serving endpoint, or points an existing one at the new version. It
+  then waits until the endpoint answers, and prints one answer. The endpoint runs on an H100 (`GPU_XLARGE`) on AWS, or
+  an A100 (`GPU_LARGE`) on Azure.
+
+Leave out `--endpoint`, or both `--uc-model` and `--endpoint`, to stop after an earlier step.
+
+**Permissions and previews.** The job and the notebook run as you, and need:
+
+- `READ VOLUME` on the inputs' volumes and `WRITE VOLUME` on the output's;
+- `CREATE MODEL` on the model's schema;
+- Custom LLM Serving, which is in Public Preview and must be enabled by a workspace admin on the Previews page.
+
+**Time and cost.**
+
+- The merge takes about 12 minutes on an H100.
+- Registering takes longer, because MLflow uploads the weights twice: once as the logged model and once as the
+  packed version.
+- A new endpoint answered about 8 minutes after it was created. A first deployment can take up to an hour.
+- The endpoint bills until you delete it: `databricks serving-endpoints delete <endpoint> -p <profile>`.
+
+Query the endpoint with any OpenAI client, as the notebook's last cell does; `model` is the endpoint's name.
+
+## Tests
+
+```bash
+pip install -e ".[test]"             # or use an environment that has PyTorch, MLflow and nbclient
+python -m unittest discover -s tests  # CPU, tiny synthetic checkpoints, under two minutes
+ruff check . && ruff format --check .
+```
+
+The tests run the notebook on the CPU, and check the job's command against the command line. They also check that
+`reference_mxfp4.py` and `reference_matched.py` are byte-identical to the research merger they were copied from,
+using the hashes in `gpt_oss_merge/provenance.json`.
+
+On Databricks, the job and the notebook each merged the contract-clause adapter into GPT-OSS 120B on one H100, in
+about 12 minutes. The merges were byte-identical in every file across four runs: the job and the notebook, on an AWS
+and an Azure workspace, with the base from a volume or from Hugging Face. A merge the job saved was then checked in
+place: every file's SHA-256 and twelve targets recomputed from the base and adapter. vLLM then served it with the
+endpoint's settings.

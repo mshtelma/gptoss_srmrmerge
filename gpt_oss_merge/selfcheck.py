@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import json
 import tempfile
 from pathlib import Path
@@ -19,7 +20,7 @@ from safetensors.torch import load_file
 
 from . import reference_mxfp4 as mx
 from .adapter import LoraAdapter, expert_factors
-from .arithmetic import expert_variates
+from .arithmetic import exact_float32, expert_variates
 from .fixtures import write_random_adapter, write_tiny_base
 from .merge import merge_lora
 from .reference_matched import matched_multipliers
@@ -29,16 +30,13 @@ FP4_GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0
 
 
 def run(device: str = "cuda", ranks: tuple[int, ...] = (8, 32, 128)) -> None:
-    previous = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    try:
+    """Run every check on ``device`` with the merge's float32 settings; raise AssertionError at the first failure."""
+    with exact_float32():
         check_rounding(device)
         check_expert_layout(device)
         for rank in ranks:
             check_file_merge(device, rank)
         check_exports(device)
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = previous
     print(f"Self-check passed on {device}: FP4 rounding, expert layout, MR/SR merges at ranks {list(ranks)}, "
           "and the BF16 and FP8 exports")  # fmt: skip
 
@@ -123,14 +121,10 @@ def check_file_merge(device: str, rank: int) -> None:
         outputs = {"mr": root / "mr", "sr": root / "sr"}
         with contextlib.redirect_stdout(io.StringIO()):
             merge_lora(base_dir, adapter, outputs, device=device)
-        base = {**load_file(str(base_dir / "model-00001-of-00002.safetensors")),
-                **load_file(str(base_dir / "model-00002-of-00002.safetensors"))}  # fmt: skip
-        factors = {**load_file(str(adapter_dir / "adapter_model-00001-of-00002.safetensors")),
-                   **load_file(str(adapter_dir / "adapter_model-00002-of-00002.safetensors"))}  # fmt: skip
+        base, factors = _load(base_dir), _load(adapter_dir)
         merged = {}
         for method, path in outputs.items():
-            merged[method] = {**load_file(str(path / "model-00001-of-00002.safetensors")),
-                              **load_file(str(path / "model-00002-of-00002.safetensors"))}  # fmt: skip
+            merged[method] = _load(path)
             for name, tensor in base.items():
                 adapted = name.endswith(("q_proj.weight", "o_proj.weight", "gate_up_proj_blocks", "down_proj_blocks"))
                 if not adapted and not torch.equal(merged[method][name], tensor):
@@ -196,7 +190,7 @@ def check_exports(device: str) -> None:
             if (quantization or {}).get("quant_method") != (None if method == "bf16" else "fp8"):
                 raise AssertionError(f"{method} has the wrong quantization_config: {quantization}")
         projections = (("gate_up_proj", ".base_layer"), ("down_proj", ""))
-        for layer, (projection, stem) in ((layer, item) for layer in (0, 1) for item in projections):
+        for layer, (projection, stem) in itertools.product((0, 1), projections):
             name = f"model.layers.{layer}.mlp.experts.{projection}"
             blocks, scales = base[f"{name}_blocks"], base[f"{name}_scales"]
             experts, rows = blocks.shape[:2]
@@ -228,6 +222,7 @@ def check_exports(device: str) -> None:
 
 
 def _load(directory: Path) -> dict[str, torch.Tensor]:
+    """Return every tensor in the directory's safetensors files."""
     tensors = {}
     for shard in sorted(Path(directory).glob("*.safetensors")):
         tensors.update(load_file(str(shard)))

@@ -19,9 +19,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -32,6 +32,7 @@ from .adapter import LoraAdapter, LoraTarget
 from .arithmetic import (
     GROUP,
     Stats,
+    decode_expert,
     exact_float32,
     expert_update,
     expert_variates,
@@ -39,8 +40,16 @@ from .arithmetic import (
     moments,
     round_mxfp4,
 )
-from .checkpoints import COPY_CHUNK, TensorInfo, read_bytes, read_index, to_bytes, to_tensor
-from .records import EXPERT_LOG, MergeResult, copy_metadata, describe_base, describe_target, finish
+from .checkpoints import (
+    COPY_CHUNK,
+    TensorInfo,
+    read_expert_tensor,
+    read_index,
+    require_free_disk,
+    to_bytes,
+    to_tensor,
+)
+from .records import EXPERT_LOG, MergeResult, copy_metadata, finish, merge_record
 from .reference_matched import MATCHED_ITERATIONS, MATCHED_RANGE
 
 METHODS = ("mr", "sr", "bf16", "fp8", "fp8-mr")
@@ -90,15 +99,15 @@ def _check(base_dir: Path, adapter: LoraAdapter, outputs: dict[str, Path], devic
         raise RuntimeError("No CUDA GPU is available; set the device to 'cpu' only for small test checkpoints")
 
 
-def _merge_mxfp4(base_dir: Path, adapter: LoraAdapter, outputs: dict[str, Path], *, seed, device, inputs):
+def _merge_mxfp4(
+    base_dir: Path, adapter: LoraAdapter, outputs: dict[str, Path], *, seed: int, device: str, inputs: dict | None
+) -> dict[str, MergeResult]:
     tensors = read_index(base_dir)
     shards = sorted({info.shard for info in tensors.values()})
     base_bytes = sum((base_dir / shard).stat().st_size for shard in shards)
     for path in outputs.values():
         path.mkdir(parents=True, exist_ok=True)
-    free = shutil.disk_usage(next(iter(outputs.values()))).free
-    if free < base_bytes * len(outputs) + 4 * 1024**3:
-        raise OSError(f"Need {base_bytes * len(outputs) / 1024**3:.0f} GiB of free disk, have {free / 1024**3:.0f} GiB")
+    require_free_disk(next(iter(outputs.values())), base_bytes * len(outputs))
     for path in outputs.values():
         copy_metadata(base_dir, path)
 
@@ -131,23 +140,15 @@ def _merge_mxfp4(base_dir: Path, adapter: LoraAdapter, outputs: dict[str, Path],
     results = {}
     for method, path in outputs.items():
         settings = {"seed": seed} if method == "sr" else {"range": MATCHED_RANGE, "iterations": MATCHED_ITERATIONS}
-        record = {
-            "method": method,
-            "experts": "MXFP4 on the base's block scales",
-            "inputs": inputs or {},
-            "base": describe_base(base_dir, base_hashes),
-            "adapter": {"path": str(adapter.directory), "files_sha256": adapter.file_hashes, "config": adapter.config},
-            "settings": settings,
-            "targets": {name: describe_target(target) for name, target in adapter.targets.items()},
-            "stats": merger.stats[method].summary(),
-            "unchanged_tensors_verified": unchanged,
-            "versions": {"torch": torch.__version__},
-            "seconds": round(seconds, 1),
-        }
+        record = merge_record(
+            method, "MXFP4 on the base's block scales", inputs=inputs, base_dir=base_dir, base_hashes=base_hashes,
+            adapter=adapter, settings=settings, stats=merger.stats[method].summary(), unchanged=unchanged,
+            seconds=seconds,
+        )  # fmt: skip
         results[method] = finish(path, record, output_hashes[method])
-    if not any(target.kind == "experts" for target in adapter.targets.values()) and len(outputs) > 1:
-        if len({json.dumps(output_hashes[method], sort_keys=True) for method in outputs}) != 1:
-            raise AssertionError("An attention-only adapter must give the same model with every method")
+    attention_only = not any(target.kind == "experts" for target in adapter.targets.values())
+    if attention_only and len({json.dumps(output_hashes[method], sort_keys=True) for method in outputs}) > 1:
+        raise AssertionError("An attention-only adapter must give the same model with every method")
     print(f"Merged in {seconds / 60:.1f} minutes", flush=True)
     return results
 
@@ -155,7 +156,16 @@ def _merge_mxfp4(base_dir: Path, adapter: LoraAdapter, outputs: dict[str, Path],
 class _TensorMerger:
     """Merge the adapter's update into one base tensor for every method, accumulating statistics."""
 
-    def __init__(self, base_dir: Path, tensors: dict, adapter: LoraAdapter, outputs: dict[str, Path], *, seed, device):
+    def __init__(
+        self,
+        base_dir: Path,
+        tensors: dict[str, TensorInfo],
+        adapter: LoraAdapter,
+        outputs: dict[str, Path],
+        *,
+        seed: int,
+        device: str,
+    ):
         self.base_dir, self.tensors, self.adapter = base_dir, tensors, adapter
         self.methods = tuple(outputs)
         self.seed, self.device = int(seed), device
@@ -184,18 +194,15 @@ class _TensorMerger:
 
     def _experts(self, target: LoraTarget, data: bytes) -> dict[str, bytes]:
         info = self.tensors[target.weight]
-        scales_info = self.tensors[target.weight.removesuffix("_blocks") + "_scales"]
         a, b = self.adapter.load(target)
         experts, rows, columns = a.shape[0], b.shape[1], a.shape[-1]
         if info.shape[:2] != (experts, rows) or info.size * 2 != experts * rows * columns:
             raise ValueError(f"Packed expert axes do not match the update of {target.weight}")
-        packed = to_tensor(data, info).reshape(experts, rows, columns // 2)
-        scales = to_tensor(read_bytes(self.base_dir, scales_info), scales_info).reshape(experts, rows, columns // GROUP)
+        packed, scales = read_expert_tensor(self.base_dir, self.tensors, target.weight, data)
         merged = {method: packed.clone() for method in self.methods}
         for expert in range(experts):
-            base_rows = mx.pack_mxfp4_rows(packed[expert].to(self.device), scales[expert].to(self.device), GROUP)
+            base_rows, original = decode_expert(packed[expert], scales[expert], self.device)
             delta = expert_update(target, a, b, expert, self.device)
-            original = mx.dequantize_mxfp4_rows(base_rows, GROUP).float()
             for method in self.methods:
                 variates = None
                 if method == "sr":
@@ -209,25 +216,20 @@ class _TensorMerger:
                 merged[method][expert].copy_(codes.cpu())
                 values = moments(delta, mx.dequantize_mxfp4_rows(new_rows, GROUP).float() - original)
                 changed = mx.mxfp4_code_changes(base_rows, new_rows, GROUP)
-                _count_expert(self.stats[method], self.expert_logs[method], target, expert, delta.numel(), values,
-                              changed_codes=changed, unmatched_rows=unmatched, matched_rows=matched)  # fmt: skip
+                self.stats[method].add_expert(
+                    self.expert_logs[method], target, expert, delta.numel(), values,
+                    changed_codes=changed, unmatched_rows=unmatched, matched_rows=matched,
+                )  # fmt: skip
         print(f"Merged layer {target.layer} {target.projection}: {experts} experts", flush=True)
         return {method: to_bytes(value.reshape(info.shape)) for method, value in merged.items()}
 
 
-def _count_expert(stats: Stats, log, target: LoraTarget, expert: int, elements: int, values: list[float], **counts):
-    """Add one expert matrix's update to the statistics and to ``merge_experts.jsonl``."""
-    stats.counts["expert_matrices"] += 1
-    stats.counts["expert_elements"] += elements
-    for key, value in counts.items():
-        stats.counts[key] += value
-    stats.add(("experts", target.projection), values)
-    line = {"layer": target.layer, "projection": target.projection, "expert": expert, "elements": elements, **counts,
-            "dot": values[0], "delta_squared": values[1], "served_squared": values[2]}  # fmt: skip
-    log.write(json.dumps(line) + "\n")
-
-
-def _rewrite_shard(source: Path, destinations: dict[str, Path], replacements: list, merge_tensor):
+def _rewrite_shard(
+    source: Path,
+    destinations: dict[str, Path],
+    replacements: list[tuple[str, TensorInfo]],
+    merge_tensor: Callable[[str, bytes], dict[str, bytes]],
+) -> tuple[str, dict[str, str], list[tuple[int, int, str]]]:
     """Copy one shard to every destination, replacing the adapted tensors' bytes.
 
     Return the source's SHA-256, each destination's SHA-256, and the unchanged byte ranges with their SHA-256.

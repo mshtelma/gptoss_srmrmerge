@@ -246,7 +246,9 @@ def write_vllm_adapter(adapter: LoraAdapter, destination: Path) -> dict:
 
     tensors: dict[str, torch.Tensor] = {}
     folded: dict[str, float] = {}
-    expert_layers: dict[int, dict[str, tuple[int, torch.dtype]]] = defaultdict(dict)  # layer -> projection -> rank
+    expert_layers: dict[int, dict[str, tuple[int, torch.dtype]]] = defaultdict(
+        dict
+    )  # layer -> projection -> (rank, dtype)
     for target in adapter.targets.values():
         a, b = adapter.read(target.lora_a), adapter.read(target.lora_b)
         if target.kind == "experts":
@@ -329,10 +331,11 @@ def _values(values: set) -> str:
 
 
 def _ranges(numbers: set[int]) -> str:
-    numbers, spans, start = sorted(numbers), [], None
-    for i, number in enumerate(numbers):
-        start = number if start is None else start
-        if i + 1 == len(numbers) or numbers[i + 1] != number + 1:
-            spans.append(f"{start}" if start == number else f"{start}-{number}")
-            start = None
-    return ", ".join(spans)
+    """Return the numbers as ranges of consecutive ones: {0, 1, 2, 5} gives "0-2, 5"."""
+    spans: list[list[int]] = []
+    for number in sorted(numbers):
+        if spans and number == spans[-1][1] + 1:
+            spans[-1][1] = number
+        else:
+            spans.append([number, number])
+    return ", ".join(f"{first}" if first == last else f"{first}-{last}" for first, last in spans)

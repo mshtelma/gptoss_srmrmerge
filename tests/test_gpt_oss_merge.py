@@ -9,14 +9,11 @@ import contextlib
 import io
 import json
 import os
-import re
 import socket
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
-import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -28,11 +25,15 @@ sys.path.insert(0, str(FOLDER))
 
 import gpt_oss_merge  # noqa: E402
 from gpt_oss_merge import checkpoints, cli, isolated, reference_mxfp4, selfcheck, serving  # noqa: E402
-from gpt_oss_merge.adapter import LoraAdapter, write_vllm_adapter  # noqa: E402
+from gpt_oss_merge.adapter import LoraAdapter, _ranges, write_vllm_adapter  # noqa: E402
+from gpt_oss_merge.arithmetic import round_mxfp4  # noqa: E402
 from gpt_oss_merge.audit import audit_merge, print_audit  # noqa: E402
-from gpt_oss_merge.compare import METHODS as COMPARED  # noqa: E402
-from gpt_oss_merge.compare import compare_methods, print_comparison  # noqa: E402
-from gpt_oss_merge.deploy import WORKLOAD_GPU_BYTES, choose_workload  # noqa: E402
+from gpt_oss_merge.compare import (  # noqa: E402
+    COMPARED,
+    compare_methods,
+    print_comparison,
+)
+from gpt_oss_merge.deploy import WORKLOAD_GPU_BYTES, choose_workload, register_model  # noqa: E402
 from gpt_oss_merge.fixtures import write_random_adapter, write_tiny_base  # noqa: E402
 from gpt_oss_merge.merge import merge_lora  # noqa: E402
 from gpt_oss_merge.records import completed_merge, copy_merged_model, same_merge  # noqa: E402
@@ -47,6 +48,11 @@ EXPERT_RANKS = {"mlp.experts.gate_up_proj": 8, "mlp.experts.down_proj": 8}
 
 def quiet():
     return contextlib.redirect_stdout(io.StringIO())
+
+
+def raise_an_error_that_cannot_be_pickled():
+    """Run in a child process by IsolatedTest: a lambda in an exception cannot be pickled back."""
+    raise ValueError("not picklable", lambda: None)
 
 
 class Scratch(unittest.TestCase):
@@ -79,6 +85,10 @@ class SelfCheckTest(unittest.TestCase):
 
 
 class AdapterTest(Scratch):
+    def test_layers_print_as_ranges(self):
+        self.assertEqual(_ranges({0, 1, 2, 5, 7, 8}), "0-2, 5, 7-8")
+        self.assertEqual(_ranges({3}), "3")
+
     def test_scales_follow_rank_and_alpha_patterns(self):
         adapter = LoraAdapter(self.adapter(rank=32, rank_pattern=EXPERT_RANKS), self.base)
         by_kind = {(t.kind, t.rank, t.scale) for t in adapter.targets.values()}
@@ -146,7 +156,7 @@ class AdapterTest(Scratch):
                     "base_model.model.model.layers.0.mlp.router.lora_B.weight": torch.zeros(4, 16),
                 },
                 str(d / "adapter_model.safetensors"),
-            ),  # fmt: skip
+            ),
         }
         for name, break_it in cases.items():
             with self.subTest(name):
@@ -251,8 +261,13 @@ class MergeTest(Scratch):
         with self.assertRaises(FileExistsError):
             copy_merged_model(self.merge(self.adapter("other-adapter", seed=1), "other"), copy)
         shard = next(copy.glob("model-*.safetensors"))
-        shard.write_bytes(b"x" * shard.stat().st_size)
-        (copy / ".complete").unlink()
+        shard.write_bytes(b"x" * shard.stat().st_size)  # same size, other bytes: copied again
+        with quiet():
+            copy_merged_model(output, copy)
+        self.assertEqual(checkpoints.sha256_file(shard), completed_merge(output)["files_sha256"][shard.name])
+        shard.unlink()
+        source = output / shard.name
+        source.write_bytes(b"y" * source.stat().st_size)  # a source file that no longer matches merge.json
         with self.assertRaises(OSError):
             copy_merged_model(output, copy)
 
@@ -408,6 +423,22 @@ class AuditTest(Scratch):
         self.assertAlmostEqual(table["bf16"]["retained_projection"], 1.0, delta=0.01)
         self.assertLess(table["mxfp4-rtn"]["retained_projection"], table["mr"]["retained_projection"])
         self.assertLess(table["mr"]["noise_to_update"], table["sr"]["noise_to_update"])
+
+    def test_the_comparison_seed_seeds_stochastic_rounding(self):
+        adapter = LoraAdapter(self.adapter(), self.base)
+        tables = [
+            {row["method"]: row for row in compare_methods(self.base, adapter, seed=seed, device="cpu")}
+            for seed in (0, 5)
+        ]
+        # The tiny base has few enough experts that both seeds sample all of them, in different orders.
+        self.assertAlmostEqual(tables[0]["mr"]["retained_projection"], tables[1]["mr"]["retained_projection"], 9)
+        self.assertNotEqual(tables[0]["sr"]["retained_projection"], tables[1]["sr"]["retained_projection"])
+        with self.assertRaises(ValueError):
+            compare_methods(self.base, adapter, samples=0, device="cpu")
+
+    def test_an_unknown_rounding_is_refused(self):
+        with self.assertRaises(ValueError):
+            round_mxfp4("nearest", torch.zeros(1, 32), torch.zeros(1, 32))
 
     def test_an_update_too_large_for_the_base_scales_is_pointed_out(self):
         adapter = LoraAdapter(self.adapter(lora_alpha=4096), self.base)
@@ -624,6 +655,12 @@ class IsolatedTest(Scratch):
         self.assertFalse(torch.cuda.is_initialized())
         self.assertNotIn("RuntimeWarning", output.getvalue())  # the package must not import isolated, the entry point
 
+    def test_an_error_that_cannot_be_pickled_arrives_with_the_childs_traceback(self):
+        with self.assertRaises(RuntimeError) as caught, quiet():
+            isolated.call(raise_an_error_that_cannot_be_pickled)
+        self.assertIn("ValueError: ('not picklable'", str(caught.exception))
+        self.assertIn('raise ValueError("not picklable", lambda: None)', caught.exception.__notes__[0])
+
 
 class CheckpointsTest(Scratch):
     def test_local_directories_are_used_in_place(self):
@@ -671,6 +708,22 @@ class ApiTest(Scratch):
         self.assertEqual(completed_merge(saved)["files_sha256"], merged.record["files_sha256"])
         with self.assertRaises(ValueError):
             inputs.merge("rtn", device="cpu")
+
+    def test_a_saved_merge_opens_checked_without_merging_again(self):
+        with quiet():
+            inputs = gpt_oss_merge.load(str(self.base), str(self.adapter()), work_dir=self.root / "work")
+            saved = inputs.merge("mr", device="cpu").save(self.root / "volume" / "mr")
+            opened = gpt_oss_merge.load_merged(saved, work_dir=self.root / "elsewhere")
+        self.assertEqual((opened.method, opened.path, opened.audit), ("mr", self.root / "elsewhere" / "merged-mr", {}))
+        self.assertEqual(opened.record["files_sha256"], completed_merge(saved)["files_sha256"])
+        (saved / ".complete").unlink()
+        with self.assertRaises(ValueError):
+            gpt_oss_merge.load_merged(saved, work_dir=self.root / "elsewhere")
+
+    def test_registering_refuses_in_an_ai_runtime_job(self):
+        with mock.patch.dict(os.environ, {"DATABRICKS_AIR": "true"}), self.assertRaises(RuntimeError) as raised:
+            register_model("main.models.tiny", {}, "true")
+        self.assertIn("load_merged", str(raised.exception))
 
     def test_register_logs_a_model_an_endpoint_can_serve_and_deploy_serves_it(self):
         import mlflow
@@ -734,6 +787,26 @@ class CommandLineTest(Scratch):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             cli.main([*arguments, "--endpoint", "tiny"])
 
+    def test_registers_a_saved_merge_without_merging_again(self):
+        saved = self.root / "volume" / "mr"
+        arguments = ["--base", str(self.base), "--adapter", str(self.adapter()), "--device", "cpu"]
+        with quiet():
+            cli.main([*arguments, "--work-dir", str(self.root / "work"), "--output", str(saved)])
+        elsewhere = ["--merged", str(saved), "--work-dir", str(self.root / "elsewhere")]
+        with (
+            mock.patch.object(gpt_oss_merge.Merged, "register") as register,
+            mock.patch.object(cli, "check") as check,
+            quiet(),
+        ):
+            cli.main([*elsewhere, "--uc-model", "main.models.tiny"])
+        register.assert_called_once_with("main.models.tiny")
+        check.assert_not_called()
+        self.assertTrue((self.root / "elsewhere" / "merged-mr" / ".complete").is_file())
+        merge_settings = [[*elsewhere, "--method", "sr"], [*elsewhere, "--seed", "3"], [*elsewhere, "--compare"]]
+        for wrong in ([], ["--base", str(self.base)], [*elsewhere, "--base", str(self.base)], *merge_settings):
+            with self.subTest(wrong=wrong), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                cli.main(wrong)
+
     def test_runs_as_a_module(self):
         environment = {**os.environ, "PYTHONPATH": str(FOLDER)}
         command = [sys.executable, "-m", "gpt_oss_merge", "--help"]
@@ -741,29 +814,10 @@ class CommandLineTest(Scratch):
         self.assertIn("--adapter", result.stdout)
 
 
-class PackagingTest(unittest.TestCase):
-    def version(self) -> str:
-        return tomllib.loads((FOLDER / "pyproject.toml").read_text())["project"]["version"]
-
-    def test_the_job_the_notebook_and_the_readmes_name_the_wheel_this_repository_builds(self):
-        for name in ("README.md", "air_merge_job/merge.yaml", "air_merge_job/merge.ipynb", "air_merge_job/README.md"):
-            named = re.findall(r"gpt_oss_merge-([^-\s]+)-py3-none-any\.whl", (FOLDER / name).read_text())
-            self.assertTrue(named, name)
-            self.assertEqual(set(named), {self.version()}, name)
-
-    def test_the_wheel_holds_this_source(self):
-        if not (FOLDER / "gpt_oss_merge").is_dir():
-            self.skipTest("no source to compare with: the tests run against an installed wheel")
-        with zipfile.ZipFile(FOLDER / "air_merge_job" / f"gpt_oss_merge-{self.version()}-py3-none-any.whl") as wheel:
-            packaged = {name: wheel.read(name) for name in wheel.namelist() if name.startswith("gpt_oss_merge/")}
-        source = {f"gpt_oss_merge/{path.name}": path.read_bytes() for path in (FOLDER / "gpt_oss_merge").glob("*.py")}
-        source["gpt_oss_merge/provenance.json"] = (FOLDER / "provenance.json").read_bytes()
-        stale = sorted(name for name in source.keys() | packaged.keys() if source.get(name) != packaged.get(name))
-        self.assertEqual(stale, [], "rebuild the wheel: uv build --wheel && cp dist/*.whl air_merge_job/")
-
+class ProvenanceTest(unittest.TestCase):
     def test_the_reference_modules_match_their_recorded_source(self):
-        recorded = json.loads((FOLDER / "provenance.json").read_text())
         package = Path(reference_mxfp4.__file__).parent
+        recorded = json.loads((package / "provenance.json").read_text())
         for name in ("mxfp4", "matched"):
             digest = checkpoints.sha256_file(package / f"reference_{name}.py")
             self.assertEqual(digest, recorded[f"vendored_{name}_sha256"], name)

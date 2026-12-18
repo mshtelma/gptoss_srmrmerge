@@ -1,4 +1,4 @@
-"""Write tiny GPT-OSS-like checkpoints and random, untrained PEFT adapters for tests."""
+"""Write tiny GPT-OSS-like checkpoints and random, untrained PEFT adapters, for the self-check and the tests."""
 
 from __future__ import annotations
 

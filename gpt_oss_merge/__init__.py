@@ -7,8 +7,10 @@
     inputs.compare()  # optional: how much of this adapter's update each method keeps
     merged = inputs.merge("mr")  # mr, sr, bf16, fp8 or fp8-mr; audited
     merged.save("/Volumes/main/models/merged-mr")
-    model = merged.register("main.models.gpt_oss_120b_mr")  # on serverless GPU compute
+    model = merged.register("main.models.gpt_oss_120b_mr")  # in a serverless GPU notebook
     model.deploy("gpt-oss-120b-mr")  # a Custom LLM Serving endpoint; bills until deleted
+
+    gpt_oss_merge.load_merged("/Volumes/main/models/merged-mr")  # a saved merge, to register without merging again
 
 ``python -m gpt_oss_merge --base ... --adapter ... --output ... --uc-model ... --endpoint ...`` runs the same steps.
 
@@ -25,6 +27,6 @@
   byte-identical to the tested research code (see ``provenance.json``).
 """
 
-from .api import METHODS, Inputs, Merged, Registered, check, default_work_dir, load
+from .api import METHODS, Inputs, Merged, Registered, check, default_work_dir, load, load_merged
 
-__all__ = ["METHODS", "Inputs", "Merged", "Registered", "check", "default_work_dir", "load"]
+__all__ = ["METHODS", "Inputs", "Merged", "Registered", "check", "default_work_dir", "load", "load_merged"]

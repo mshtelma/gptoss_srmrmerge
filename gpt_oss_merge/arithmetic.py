@@ -8,8 +8,10 @@ update has the intended component, and ``noise_to_update`` is the norm of the re
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 from collections import defaultdict
+from typing import IO
 
 import torch
 
@@ -26,6 +28,8 @@ BOUNDED_NOTE = (
     "the base's largest values: they cannot hold changes this large, and matched rounding leaves a row unchanged when "
     "it would keep less than half of its update. A bf16 or fp8 merge keeps more."
 )
+# Below this retained projection, the comparison and the audit print BOUNDED_NOTE.
+LOW_RETAINED = 0.9
 
 
 @contextlib.contextmanager
@@ -41,7 +45,9 @@ def exact_float32():
         torch.set_float32_matmul_precision(previous[1])
 
 
-def merge_attention(weight: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scale: float):
+def merge_attention(
+    weight: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scale: float
+) -> tuple[torch.Tensor, list[float]]:
     """Return ``bf16(W + scale * B @ A)`` and the update's moments; all tensors on one device."""
     delta = scale * (b @ a)
     if delta.shape != weight.shape or not torch.isfinite(delta).all():
@@ -50,7 +56,13 @@ def merge_attention(weight: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scal
     return merged, moments(delta, merged.float() - weight.float())
 
 
-def expert_update(target: LoraTarget, a: torch.Tensor, b: torch.Tensor, expert: int, device) -> torch.Tensor:
+def decode_expert(packed: torch.Tensor, block_scales: torch.Tensor, device: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return one expert matrix of the base as MXFP4 rows and decoded to float32, from its packed codes and scales."""
+    rows = mx.pack_mxfp4_rows(packed.to(device), block_scales.to(device), GROUP)
+    return rows, mx.dequantize_mxfp4_rows(rows, GROUP).float()
+
+
+def expert_update(target: LoraTarget, a: torch.Tensor, b: torch.Tensor, expert: int, device: str) -> torch.Tensor:
     """Return one expert's float32 update ``scale * B_e @ A_e`` of shape ``[out, in]``."""
     delta = target.scale * (b[expert].to(device, dtype=torch.float32) @ a[expert].to(device, dtype=torch.float32))
     if not torch.isfinite(delta).all():
@@ -58,7 +70,9 @@ def expert_update(target: LoraTarget, a: torch.Tensor, b: torch.Tensor, expert: 
     return delta
 
 
-def expert_variates(layer: int, expert: int, projection: str, rows: int, columns: int, *, seed: int, device):
+def expert_variates(
+    layer: int, expert: int, projection: str, rows: int, columns: int, *, seed: int, device: str
+) -> torch.Tensor:
     """Return SR's uniform variates for one expert matrix in GPT-OSS row order.
 
     The variates are keyed like the trainer's fused [all gate rows; all up rows] matrix. GPT-OSS interleaves the
@@ -71,15 +85,23 @@ def expert_variates(layer: int, expert: int, projection: str, rows: int, columns
     return values.reshape(rows, columns)
 
 
-def round_mxfp4(rounding: str, rows: torch.Tensor, delta: torch.Tensor, variates=None):
-    """Return MXFP4 ``rows + delta`` on the rows' own block scales, its unmatched rows and its matched rows."""
+def round_mxfp4(
+    rounding: str, rows: torch.Tensor, delta: torch.Tensor, variates: torch.Tensor | None = None
+) -> tuple[torch.Tensor, int, int]:
+    """Return MXFP4 ``rows + delta`` on the rows' own block scales, its unmatched rows and its matched rows.
+
+    ``rounding`` is "mr" (matched), "sr" (stochastic, with ``variates``) or "rtn" (to nearest); only "mr" leaves rows
+    unmatched or matched.
+    """
+    if rounding == "mr":
+        multipliers, unmatched = matched_multipliers(mx, rows, delta)
+        merged = mx.requantize_mxfp4_rows(rows, multipliers * delta, GROUP, rounding="rtn")
+        return merged, unmatched, int((multipliers > 0).sum())
     if rounding == "sr":
         return mx.requantize_mxfp4_rows(rows, delta, GROUP, rounding="sr", variates=variates), 0, 0
     if rounding == "rtn":
         return mx.requantize_mxfp4_rows(rows, delta, GROUP, rounding="rtn"), 0, 0
-    multipliers, unmatched = matched_multipliers(mx, rows, delta)
-    merged = mx.requantize_mxfp4_rows(rows, multipliers * delta, GROUP, rounding="rtn")
-    return merged, unmatched, int((multipliers > 0).sum())
+    raise ValueError(f"Unknown MXFP4 rounding {rounding!r}; choose mr, sr or rtn")
 
 
 def merge_bf16(original: torch.Tensor, delta: torch.Tensor | None) -> torch.Tensor:
@@ -87,7 +109,9 @@ def merge_bf16(original: torch.Tensor, delta: torch.Tensor | None) -> torch.Tens
     return (original if delta is None else original + delta).to(torch.bfloat16)
 
 
-def merge_fp8(recipe: str, original: torch.Tensor, delta: torch.Tensor | None, block_scales: torch.Tensor):
+def merge_fp8(
+    recipe: str, original: torch.Tensor, delta: torch.Tensor | None, block_scales: torch.Tensor
+) -> tuple[fp8.Fp8Rows, int, int, int]:
     """Return one expert matrix merged into FP8 by ``recipe`` (see ``fp8``), as ``(rows, unmatched, matched, inexact)``.
 
     ``inexact`` counts base values the FP8 grid does not hold exactly.
@@ -104,7 +128,14 @@ def merge_fp8(recipe: str, original: torch.Tensor, delta: torch.Tensor | None, b
 
 
 def moments(delta: torch.Tensor, served: torch.Tensor) -> list[float]:
+    """Return ``<delta, served>``, ``|delta|^2`` and ``|served|^2``."""
     return [float((delta * served).sum()), float(delta.square().sum()), float(served.square().sum())]
+
+
+def projection_and_noise(dot: float, delta_squared: float, served_squared: float) -> tuple[float, float]:
+    """Return the retained projection and the noise relative to the update, from summed moments."""
+    projection = dot / delta_squared
+    return projection, math.sqrt(max(0.0, served_squared / delta_squared - projection**2))
 
 
 class Stats:
@@ -120,13 +151,29 @@ class Stats:
             for i, value in enumerate(values):
                 self.moments[kind][i] += value
 
+    def add_expert(
+        self, log: IO[str], target: LoraTarget, expert: int, elements: int, values: list[float], **counts: int
+    ) -> None:
+        """Add one expert matrix's update, and write its line of ``merge_experts.jsonl`` to ``log``.
+
+        The MXFP4 merges count ``changed_codes`` and the exports ``changed_values``; matched rounding adds
+        ``unmatched_rows`` and ``matched_rows``.
+        """
+        self.counts["expert_matrices"] += 1
+        self.counts["expert_elements"] += elements
+        for key, value in counts.items():
+            self.counts[key] += value
+        self.add(("experts", target.projection), values)
+        line = {"layer": target.layer, "projection": target.projection, "expert": expert, "elements": elements,
+                **counts, "dot": values[0], "delta_squared": values[1], "served_squared": values[2]}  # fmt: skip
+        log.write(json.dumps(line) + "\n")
+
     def summary(self) -> dict:
         summary: dict = dict(self.counts)
         for kind in ("attention", "experts", "gate_up_proj", "down_proj"):
             dot, delta_squared, served_squared = self.moments.get(kind, (0.0, 0.0, 0.0))
             if delta_squared:
-                projection = dot / delta_squared
-                noise = math.sqrt(max(0.0, served_squared / delta_squared - projection**2))
+                projection, noise = projection_and_noise(dot, delta_squared, served_squared)
                 summary[kind] = {"retained_projection": projection, "noise_to_update": noise}
         if self.sums.get("bf16_squared"):
             # FP8's rounding error relative to the BF16 merge of the same matrices, as a fraction of their RMS.

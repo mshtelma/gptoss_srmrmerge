@@ -19,19 +19,37 @@ import hashlib
 import json
 import math
 import re
-import shutil
 import struct
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import torch
 
 from . import fp8
-from . import reference_mxfp4 as mx
-from .adapter import ATTENTION, LoraAdapter
-from .arithmetic import GROUP, Stats, exact_float32, expert_update, merge_attention, merge_bf16, merge_fp8, moments
-from .checkpoints import DTYPE_BYTES, TensorInfo, read_bytes, read_index, sha256_file, to_bytes, to_tensor
-from .records import EXPERT_LOG, MergeResult, copy_metadata, describe_base, describe_target, finish
+from .adapter import ATTENTION, LoraAdapter, LoraTarget
+from .arithmetic import (
+    Stats,
+    decode_expert,
+    exact_float32,
+    expert_update,
+    merge_attention,
+    merge_bf16,
+    merge_fp8,
+    moments,
+)
+from .checkpoints import (
+    DTYPE_BYTES,
+    TensorInfo,
+    read_bytes,
+    read_expert_tensor,
+    read_index,
+    require_free_disk,
+    sha256_file,
+    to_bytes,
+    to_tensor,
+)
+from .records import EXPERT_LOG, MergeResult, copy_metadata, finish, merge_record
 from .reference_matched import MATCHED_ITERATIONS, MATCHED_RANGE
 
 METHODS = ("bf16", "fp8", "fp8-mr")
@@ -67,9 +85,7 @@ def write_model(
         for _, dtype, shape in specs
     )
     output.mkdir(parents=True, exist_ok=True)
-    free = shutil.disk_usage(output).free
-    if free < size + 4 * 1024**3:
-        raise OSError(f"Need {size / 1024**3:.0f} GiB of free disk, have {free / 1024**3:.0f} GiB")
+    require_free_disk(output, size)
     copy_metadata(base_dir, output, skip=("config.json", "model.safetensors.index.json"))
 
     started = time.monotonic()
@@ -115,20 +131,14 @@ def write_model(
             raise AssertionError(f"{name} changed while copying")
     print(f"Verified the bytes of all {len(kept)} unchanged tensors", flush=True)
     seconds = time.monotonic() - started
-    record = {
-        "method": method,
-        "experts": DESCRIPTIONS[method],
-        "inputs": inputs or {},
-        "base": describe_base(base_dir, {shard: sha256_file(base_dir / shard) for shard in shards}),
-        "adapter": {"path": str(adapter.directory), "files_sha256": adapter.file_hashes, "config": adapter.config},
-        "settings": {"layout": "Hugging Face [experts, in, out]", "attention": "BF16"}
-        | ({"range": MATCHED_RANGE, "iterations": MATCHED_ITERATIONS} if method == "fp8-mr" else {}),
-        "targets": {name: describe_target(target) for name, target in adapter.targets.items()},
-        "stats": writer.stats.summary(),
-        "unchanged_tensors_verified": len(kept),
-        "versions": {"torch": torch.__version__},
-        "seconds": round(seconds, 1),
-    }
+    settings = {"layout": "Hugging Face [experts, in, out]", "attention": "BF16"}
+    if method == "fp8-mr":
+        settings |= {"range": MATCHED_RANGE, "iterations": MATCHED_ITERATIONS}
+    record = merge_record(
+        method, DESCRIPTIONS[method], inputs=inputs, base_dir=base_dir,
+        base_hashes={shard: sha256_file(base_dir / shard) for shard in shards}, adapter=adapter, settings=settings,
+        stats=writer.stats.summary(), unchanged=len(kept), seconds=seconds,
+    )  # fmt: skip
     print(f"Merged in {seconds / 60:.1f} minutes", flush=True)
     return finish(output, record, shard_hashes)
 
@@ -157,12 +167,14 @@ def plan_shard(tensors: dict[str, TensorInfo], shard: str, method: str) -> list[
 class _ExpertWriter:
     """Produce the merged bytes of attention weights and expert tensors, accumulating statistics."""
 
-    def __init__(self, base_dir: Path, tensors: dict, adapter: LoraAdapter, method: str, device, log_path: Path):
+    def __init__(
+        self, base_dir: Path, tensors: dict[str, TensorInfo], adapter: LoraAdapter, method: str, device: str, log: Path
+    ):
         self.base_dir, self.tensors, self.adapter, self.method, self.device = base_dir, tensors, adapter, method, device
         self.stats = Stats()
-        self.log = log_path.open("w")
+        self.log = log.open("w")
 
-    def attention(self, target) -> bytes:
+    def attention(self, target: LoraTarget) -> bytes:
         weight = to_tensor(read_bytes(self.base_dir, self.tensors[target.weight]), self.tensors[target.weight])
         a, b = (factor.to(self.device, dtype=torch.float32) for factor in self.adapter.load(target))
         merged, values = merge_attention(weight.to(self.device), a, b, target.scale)
@@ -170,23 +182,20 @@ class _ExpertWriter:
         self.stats.add(("attention",), values)
         return to_bytes(merged)
 
-    def experts(self, name: str):
+    def experts(self, name: str) -> Iterator[tuple[str, bytes]]:
         """Yield the output tensors of one packed expert tensor: the experts, then their FP8 scales."""
         info = self.tensors[name]
         prefix = name.removesuffix("_blocks")
-        scales_info = self.tensors[prefix + "_scales"]
         experts, rows = info.shape[:2]
         columns = info.size * 2 // (experts * rows)
-        packed = to_tensor(read_bytes(self.base_dir, info), info).reshape(experts, rows, columns // 2)
-        block_scales = to_tensor(read_bytes(self.base_dir, scales_info), scales_info).reshape(experts, rows, -1)
+        packed, block_scales = read_expert_tensor(self.base_dir, self.tensors, name)
         target = self.adapter.targets.get(name)
         a, b = self.adapter.load(target) if target else (None, None)
         dtype = torch.bfloat16 if self.method == "bf16" else torch.float8_e4m3fn
         merged = torch.empty(experts, columns, rows, dtype=dtype)
         scales = torch.empty(experts, dtype=torch.float32)
         for expert in range(experts):
-            base_rows = mx.pack_mxfp4_rows(packed[expert].to(self.device), block_scales[expert].to(self.device), GROUP)
-            original = mx.dequantize_mxfp4_rows(base_rows, GROUP).float()
+            _, original = decode_expert(packed[expert], block_scales[expert], self.device)
             delta = expert_update(target, a, b, expert, self.device) if target else None
             counts = {}
             if self.method == "bf16":
@@ -207,23 +216,15 @@ class _ExpertWriter:
             merged[expert].copy_(stored.t().cpu())
             self.stats.counts["experts_converted"] += 1
             if target is not None:
-                self._count(target, expert, delta, served, changed_values=int((served != 0).sum()), **counts)
+                self.stats.add_expert(
+                    self.log, target, expert, delta.numel(), moments(delta, served),
+                    changed_values=int((served != 0).sum()), **counts,
+                )  # fmt: skip
         print(f"Converted layer {name.split('.')[2]} {prefix.rsplit('.', 1)[-1]}: {experts} experts", flush=True)
         yield prefix, to_bytes(merged)
         if self.method != "bf16":
-            yield f"{prefix}.weight_scale", to_bytes(scales[:, None].repeat(1, 2) if "gate_up" in prefix else scales)
-
-    def _count(self, target, expert: int, delta: torch.Tensor, served: torch.Tensor, **counts) -> None:
-        values = moments(delta, served)
-        stats = self.stats
-        stats.counts["expert_matrices"] += 1
-        stats.counts["expert_elements"] += delta.numel()
-        for key, value in counts.items():
-            stats.counts[key] += value
-        stats.add(("experts", target.projection), values)
-        line = {"layer": target.layer, "projection": target.projection, "expert": expert, "elements": delta.numel(),
-                **counts, "dot": values[0], "delta_squared": values[1], "served_squared": values[2]}  # fmt: skip
-        self.log.write(json.dumps(line) + "\n")
+            gate_up = prefix.endswith("gate_up_proj")  # one scale per expert, stored for both of its halves
+            yield f"{prefix}.weight_scale", to_bytes(scales[:, None].repeat(1, 2) if gate_up else scales)
 
 
 class _SafetensorsWriter:
@@ -239,7 +240,7 @@ class _SafetensorsWriter:
             offset += size
         text = json.dumps(header, separators=(",", ":")).encode()
         text += b" " * (-len(text) % 8)
-        self.file = Path(path).open("xb")
+        self.file = Path(path).open("xb")  # noqa: SIM115 (closed by __exit__)
         self.digest = hashlib.sha256()
         self._emit(struct.pack("<Q", len(text)) + text)
         self.written = 0

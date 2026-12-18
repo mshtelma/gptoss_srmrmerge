@@ -12,6 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+import torch
+
 from .adapter import LoraAdapter, LoraTarget
 from .checkpoints import sha256_file
 
@@ -54,6 +56,35 @@ def describe_target(target: LoraTarget) -> dict:
             "alpha": target.alpha, "scale": target.scale, "lora_a": target.lora_a, "lora_b": target.lora_b}  # fmt: skip
 
 
+def merge_record(
+    method: str,
+    experts: str,
+    *,
+    inputs: dict | None,
+    base_dir: Path,
+    base_hashes: dict[str, str],
+    adapter: LoraAdapter,
+    settings: dict,
+    stats: dict,
+    unchanged: int,
+    seconds: float,
+) -> dict:
+    """Return the contents of ``merge.json`` without the file manifest, which ``finish`` adds."""
+    return {
+        "method": method,
+        "experts": experts,
+        "inputs": inputs or {},
+        "base": describe_base(base_dir, base_hashes),
+        "adapter": {"path": str(adapter.directory), "files_sha256": adapter.file_hashes, "config": adapter.config},
+        "settings": settings,
+        "targets": {name: describe_target(target) for name, target in adapter.targets.items()},
+        "stats": stats,
+        "unchanged_tensors_verified": unchanged,
+        "versions": {"torch": torch.__version__},
+        "seconds": round(seconds, 1),
+    }
+
+
 def describe_base(base_dir: Path, shard_hashes: dict[str, str]) -> dict:
     base_dir = Path(base_dir)
     return {
@@ -87,8 +118,8 @@ def same_merge(record: dict, base_dir: Path, adapter: LoraAdapter, method: str, 
 def copy_merged_model(source: Path, destination: Path, *, workers: int = 8) -> None:
     """Copy a finished merge, for example to a Unity Catalog volume, and check every file's SHA-256.
 
-    Files already copied are kept, so an interrupted copy, or one of the same model merged again in another run, only
-    copies what is missing. The completion marker is removed first and copied last.
+    Files already there with the right SHA-256 are kept, so an interrupted copy, or one of the same model merged again
+    in another run, only copies what is missing. The completion marker is removed first and copied last.
     """
     source, destination = Path(source), Path(destination)
     record = completed_merge(source)
@@ -104,8 +135,10 @@ def copy_merged_model(source: Path, destination: Path, *, workers: int = 8) -> N
 
     def copy(name: str) -> None:
         target = destination / name
-        if name == RECORD or not target.exists() or target.stat().st_size != (source / name).stat().st_size:
-            shutil.copyfile(source / name, target)
+        kept = name != RECORD and target.exists() and target.stat().st_size == (source / name).stat().st_size
+        if kept and sha256_file(target) == expected[name]:
+            return
+        shutil.copyfile(source / name, target)
         if sha256_file(target) != expected[name]:
             raise OSError(f"{target} does not match its SHA-256 after copying")
 

@@ -6,6 +6,7 @@ as ``GPU_LARGE_RTX``, work too.
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 import time
@@ -15,8 +16,8 @@ from pathlib import Path
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import NotFound
 
-from .adapter import LoraAdapter
-from .serving import GIB, MemoryPlan, chat, memory_plan, vllm_lora_rank
+from .checkpoints import GIB
+from .serving import HttpError, MemoryPlan, chat, memory_plan
 
 # GPU memory of the single-GPU workload types that can hold GPT-OSS 120B, as CUDA reports it.
 WORKLOAD_GPU_BYTES = {
@@ -27,10 +28,15 @@ WORKLOAD_GPU_BYTES = {
 
 
 def cloud_of(client: WorkspaceClient) -> str:
-    host = client.config.host or ""
+    """Return "aws", "azure" or "gcp", from the workspace's host name."""
+    host = (client.config.host or "").rstrip("/")
     if host.endswith(".azuredatabricks.net"):
         return "azure"
-    return "gcp" if ".gcp.databricks.com" in host else "aws"
+    if ".gcp.databricks.com" in host:
+        return "gcp"
+    if not host.endswith(".cloud.databricks.com"):
+        print(f"Cannot tell the cloud from {host}; choosing endpoint GPUs as on AWS (set workload_type to choose)")
+    return "aws"
 
 
 def choose_workload(cloud: str, weights: int, lora: int) -> str | None:
@@ -44,13 +50,12 @@ def choose_workload(cloud: str, weights: int, lora: int) -> str | None:
     return None
 
 
-def endpoint_workload(client: WorkspaceClient, bundle: Path, adapter: LoraAdapter | None, requested: str = "auto"):
-    """Return ``requested``, or for "auto" the smallest workload type that holds the served model, or None."""
+def endpoint_workload(client: WorkspaceClient, bundle: Path, requested: str = "auto") -> str | None:
+    """Return ``requested``, or for "auto" the smallest workload type that holds the bundle's model, or None."""
     if requested != "auto":
         return requested
-    rank = vllm_lora_rank(adapter.max_rank) if adapter else 0
-    plan = memory_plan(Path(bundle) / "model", 0, adapter=adapter, max_lora_rank=rank)
-    return choose_workload(cloud_of(client), plan.weights, plan.lora)
+    weights = memory_plan(Path(bundle) / "model", 0).weights  # the weights only, whatever the GPU
+    return choose_workload(cloud_of(client), weights, 0)
 
 
 def register_model(
@@ -66,11 +71,18 @@ def register_model(
     """Log the serving bundle as an MLflow model that runs ``entrypoint``, register it, and return the new version.
 
     Custom LLM Serving runs the entrypoint in the model's artifacts folder, with the Python environment packed into
-    the version (``env_pack``), and never calls the model's ``predict``. Packing needs serverless compute, such as an
-    AI Runtime job or a serverless GPU notebook; elsewhere the version is registered without it, and an endpoint
-    cannot serve it. MLflow stages three copies of the bundle in ``tmp_dir`` (default: the temporary folder) and
-    uploads the weights twice, as the logged model and as the packed version.
+    the version (``env_pack``), and never calls the model's ``predict``. Packing needs a serverless notebook or
+    notebook job; elsewhere the version is registered without it, and an endpoint cannot serve it. An AI Runtime job
+    can pack its environment, but Custom LLM Serving does not start it: vLLM never runs and the container restarts,
+    so this raises there. MLflow stages three copies of the bundle in ``tmp_dir`` (default: the temporary folder) and
+    uploads the weights twice, as the logged model and as the packed version. While it runs, ``tempfile.tempdir`` is
+    ``tmp_dir`` for the whole process.
     """
+    if "DATABRICKS_AIR" in os.environ:
+        raise RuntimeError(
+            "Custom LLM Serving does not start an environment packed in an AI Runtime job. Save the merge to a volume "
+            "here, and register it in a serverless GPU notebook: gpt_oss_merge.load_merged(path).register(uc_model)"
+        )
     import mlflow
     from mlflow.pyfunc.model import ChatCompletionResponse, ChatModel
     from mlflow.utils.databricks_utils import get_databricks_runtime_version
@@ -95,7 +107,7 @@ def register_model(
     previous, tempfile.tempdir = tempfile.tempdir, str(tmp_dir)
     try:
         mlflow.set_registry_uri("databricks-uc")
-        with mlflow.start_run():  # in an AI Runtime job, the job's run
+        with mlflow.start_run():
             if params:
                 mlflow.log_params(params)
             if record:
@@ -176,23 +188,24 @@ def _wait_until_answering(client: WorkspaceClient, name: str, timeout: float = 1
         try:
             query(client, name, "Hi", max_tokens=1)
             return
-        except RuntimeError as error:
-            starting = "HTTP 404" in str(error) or "HTTP 503" in str(error)
-            if not starting or time.monotonic() > deadline:
+        except HttpError as error:
+            if error.status not in (404, 503) or time.monotonic() > deadline:  # 404 and 503 while it starts
                 raise
             time.sleep(15)
 
 
-def query(client: WorkspaceClient, name: str, prompt: str, *, adapter: str | None = None, max_tokens: int = 1024):
-    """Send one chat message to the endpoint; ``adapter`` selects a live LoRA adapter instead of the base model.
+def query(
+    client: WorkspaceClient, name: str, prompt: str, *, adapter_name: str | None = None, max_tokens: int = 1024
+) -> str:
+    """Send one chat message to the endpoint; ``adapter_name`` selects a live LoRA adapter instead of the base model.
 
     The endpoint's ``/invocations`` route always uses the base model, so adapter requests go to the workspace's
     chat-completions route with the endpoint named in a header.
     """
     headers = client.config.authenticate()
-    if adapter is None:
+    if adapter_name is None:
         return chat(f"{client.config.host}/serving-endpoints/{name}/invocations", prompt, max_tokens=max_tokens,
                     headers=headers)  # fmt: skip
     headers = {**headers, "Databricks-Model-Serving-Endpoint": name}
     url = f"{client.config.host}/serving-endpoints/chat/completions"
-    return chat(url, prompt, model=adapter, max_tokens=max_tokens, headers=headers)
+    return chat(url, prompt, model=adapter_name, max_tokens=max_tokens, headers=headers)

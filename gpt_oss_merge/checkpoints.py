@@ -27,6 +27,7 @@ import torch
 HF_PATTERNS = ("*.json", "*.safetensors", "*.jinja", "*.model", "*.txt", "LICENSE", "USAGE_POLICY")
 HF_SKIP = ("original/*", "metal/*")
 MLFLOW_SCHEMES = ("runs:/", "models:/", "dbfs:/")
+GIB = 1024**3
 COPY_CHUNK = 64 * 1024**2
 DTYPE_BYTES = {"BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "BF16": 2, "F16": 2, "F32": 4, "I32": 4, "F64": 8, "I64": 8}
 TORCH_DTYPES = {"U8": torch.uint8, "F8_E4M3": torch.float8_e4m3fn, "BF16": torch.bfloat16, "F16": torch.float16,
@@ -45,11 +46,11 @@ class Resolved:
         return {"source": self.source, "revision": self.revision, "path": str(self.path)}
 
 
-def resolve(source: str, cache_dir: Path, *, revision: str | None = None, stage_volumes: bool = True) -> Resolved:
-    """Return a local directory holding the checkpoint, downloading or staging it under ``cache_dir`` if needed.
+def resolve(source: str, cache_dir: Path, *, revision: str | None = None) -> Resolved:
+    """Return a local directory holding the checkpoint, downloading or copying it under ``cache_dir`` if needed.
 
-    Volume directories are copied to local disk when ``stage_volumes`` is set: the merge reads each file several
-    times, and vLLM loads faster from local disk.
+    Volume directories are copied to local disk: the merge reads each file several times, and vLLM loads faster from
+    local disk.
     """
     source = source.strip()
     if not source:
@@ -63,7 +64,7 @@ def resolve(source: str, cache_dir: Path, *, revision: str | None = None, stage_
         return Resolved(Path(path), source)
     local = Path(source).expanduser()
     if local.is_dir():
-        if stage_volumes and local.resolve().parts[1:2] == ("Volumes",):
+        if local.resolve().parts[1:2] == ("Volumes",):
             print(f"Copying {local} to local disk at {destination}", flush=True)
             copy_tree(local, destination)
             return Resolved(destination, source)
@@ -170,16 +171,35 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def copy_tree(source: Path, destination: Path, *, workers: int = 8) -> list[Path]:
+def copy_tree(source: Path, destination: Path, *, workers: int = 8) -> None:
     """Copy every file under ``source`` to ``destination`` in parallel, skipping files already copied."""
     files = [path for path in sorted(Path(source).rglob("*")) if path.is_file()]
 
-    def copy(path: Path) -> Path:
+    def copy(path: Path) -> None:
         target = Path(destination) / path.relative_to(source)
         if not target.exists() or target.stat().st_size != path.stat().st_size:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
-        return target
 
     with ThreadPoolExecutor(workers) as pool:
-        return list(pool.map(copy, files))
+        list(pool.map(copy, files))
+
+
+def require_free_disk(path: Path, needed: int, *, margin: int = 4 * GIB) -> None:
+    """Raise unless the disk holding ``path`` has ``needed`` bytes free, plus ``margin``."""
+    free = shutil.disk_usage(path).free
+    if free < needed + margin:
+        raise OSError(f"Need {needed / GIB:.0f} GiB of free disk, have {free / GIB:.0f} GiB")
+
+
+def read_expert_tensor(
+    directory: Path, tensors: dict[str, TensorInfo], blocks: str, data: bytes | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return a packed MXFP4 expert tensor as ``[experts, rows, columns / 2]`` codes and its block scales.
+
+    ``blocks`` names the ``..._blocks`` tensor; ``data`` is its bytes, if already read.
+    """
+    info, scales = tensors[blocks], tensors[blocks.removesuffix("_blocks") + "_scales"]
+    experts, rows = info.shape[:2]
+    packed = to_tensor(read_bytes(directory, info) if data is None else data, info).reshape(experts, rows, -1)
+    return packed, to_tensor(read_bytes(directory, scales), scales).reshape(experts, rows, -1)
