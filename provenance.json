@@ -1,0 +1,11 @@
+{
+  "origin": "/home/michael.shtelma/k31-pi-qat/e2/followups-1125/merge-matched/code",
+  "merger_sha256": "359505cf8d72e257b277c636846ee89029a40805736920ab4646e0a09f5dd3c6",
+  "mxfp4_source_sha256": "bae12b1d91e0bc718f1b6e68bef2d40f1e8c1a067eab9cba63555699e05b272e",
+  "vendored_mxfp4_sha256": "bae12b1d91e0bc718f1b6e68bef2d40f1e8c1a067eab9cba63555699e05b272e",
+  "vendored_matched_sha256": "8b8da058825971328c3780783cbe1d0f91abf803a5ceba6e1a099a0aad063147",
+  "copied_functions_without_algorithm_changes": true,
+  "MR": "matched_multipliers",
+  "SR": "requantize_mxfp4_rows(rounding=\"sr\") and frozen_variates",
+  "seed": 0
+}

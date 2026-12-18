@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gpt-oss-merge"
+version = "0.1.0"
+description = "Merge PEFT LoRA adapters into native MXFP4 GPT-OSS checkpoints, and serve the result with vLLM"
+readme = "README.md"
+requires-python = ">=3.11"
+# What merging needs. The notebook and the AI Runtime job install the wheel with --no-deps into an environment that
+# has these; the extras are for serving (the notebook) and for MLflow sources and Databricks endpoints.
+dependencies = ["huggingface_hub", "safetensors", "torch"]
+
+[project.optional-dependencies]
+serving = ["requests", "transformers", "vllm"]
+databricks = ["databricks-sdk", "mlflow-skinny"]
+
+[project.scripts]
+gpt-oss-merge = "gpt_oss_merge.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["gpt_oss_merge"]
+
+# reference_matched.py, kept byte-identical to the research code, points to this record of its source.
+[tool.hatch.build.targets.wheel.force-include]
+"provenance.json" = "gpt_oss_merge/provenance.json"
