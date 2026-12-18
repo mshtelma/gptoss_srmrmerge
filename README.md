@@ -136,12 +136,15 @@ Leave out `--endpoint`, or both `--uc-model` and `--endpoint`, to stop after an 
 - `CREATE MODEL` on the model's schema;
 - Custom LLM Serving, which is in Public Preview and must be enabled by a workspace admin on the Previews page.
 
-**Time and cost.**
+**Time and cost.** For GPT-OSS 120B and a rank-128 adapter, on one H100:
 
-- The merge takes about 12 minutes on an H100.
-- Registering takes longer, because MLflow uploads the weights twice: once as the logged model and once as the
-  packed version.
-- A new endpoint answered about 8 minutes after it was created. A first deployment can take up to an hour.
+- The job took 14 minutes: the download, the self-check, a 12-minute merge, and the copy to the volume.
+- The notebook took 19 minutes to serve the job's saved merge:
+  - 1 minute to copy the merge and check it;
+  - 11 minutes to register it (MLflow uploads the weights twice, as the logged model and as the packed version);
+  - 7 minutes until the new endpoint answered.
+
+  A first deployment can take up to an hour.
 - The endpoint bills until you delete it: `databricks serving-endpoints delete <endpoint> -p <profile>`.
 
 Query the endpoint with any OpenAI client, as the notebook's last cell does; `model` is the endpoint's name.
@@ -162,4 +165,6 @@ On Databricks, the job and the notebook each merged the contract-clause adapter 
 about 12 minutes. The merges were byte-identical in every file across four runs: the job and the notebook, on an AWS
 and an Azure workspace, with the base from a volume or from Hugging Face. A merge the job saved was then checked in
 place: every file's SHA-256 and twelve targets recomputed from the base and adapter. vLLM then served it with the
-endpoint's settings.
+endpoint's settings. From this repository's layout, as a Git folder on AWS, `yaml/merge.yaml` and
+`notebook/merge.ipynb` each merged the same model again, byte-identical in every file. The notebook then registered
+the job's saved merge and served it on a new endpoint, which answered.
