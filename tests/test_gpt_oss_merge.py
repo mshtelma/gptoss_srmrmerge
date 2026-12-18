@@ -6,6 +6,7 @@ Run from the repository root: ``python -m unittest discover -s tests``.
 from __future__ import annotations
 
 import contextlib
+import importlib.metadata
 import io
 import json
 import os
@@ -25,7 +26,7 @@ sys.path.insert(0, str(FOLDER))
 
 import gpt_oss_merge  # noqa: E402
 from gpt_oss_merge import checkpoints, cli, isolated, reference_mxfp4, selfcheck, serving  # noqa: E402
-from gpt_oss_merge.adapter import LoraAdapter, _ranges, write_vllm_adapter  # noqa: E402
+from gpt_oss_merge.adapter import LoraAdapter, _ranges, copy_peft_adapter, write_vllm_adapter  # noqa: E402
 from gpt_oss_merge.arithmetic import round_mxfp4  # noqa: E402
 from gpt_oss_merge.audit import audit_merge, print_audit  # noqa: E402
 from gpt_oss_merge.compare import (  # noqa: E402
@@ -219,6 +220,25 @@ class VllmAdapterTest(Scratch):
         zero = tensors["base_model.model.model.layers.0.mlp.experts.base_layer.lora_B.weight"]
         self.assertEqual((tuple(zero.shape), int(zero.abs().sum())), ((128, 16 * 4), 0))
 
+    def test_vllm_035_gets_the_adapter_as_trained(self):
+        source = self.adapter(rank=32, rank_pattern=EXPERT_RANKS)
+        adapter = LoraAdapter(source, self.base)
+        self.assertEqual((adapter.max_rank, adapter.expert_rank), (32, 8))
+        self.assertIsNone(LoraAdapter(self.adapter("attention", experts=()), self.base).expert_rank)
+        copy = self.root / "copy"
+        description = copy_peft_adapter(adapter, copy)
+        self.assertEqual((description["as_trained"], description["expert_rank"]), (True, 8))
+        for name in ("adapter_config.json", "adapter_model.safetensors"):
+            self.assertEqual((source / name).read_bytes(), (copy / name).read_bytes())
+        self.assertEqual(copy_peft_adapter(adapter, copy), description)
+        # Each kind of copy replaces the other in the same folder rather than taking it for its own.
+        self.assertNotIn("as_trained", write_vllm_adapter(adapter, copy))
+        self.assertEqual(json.loads((copy / "adapter_config.json").read_text())["rank_pattern"], {})
+        self.assertTrue(copy_peft_adapter(adapter, copy)["as_trained"])
+        self.assertEqual(json.loads((copy / "adapter_config.json").read_text())["rank_pattern"], EXPERT_RANKS)
+        with self.assertRaises(ValueError):
+            copy_peft_adapter(LoraAdapter(self.adapter("sharded", shards=2), self.base), self.root / "sharded-copy")
+
     def test_a_view_is_not_accepted_as_the_source_adapter(self):
         write_vllm_adapter(LoraAdapter(self.adapter(), self.base), self.root / "view")
         with self.assertRaises(ValueError):
@@ -275,12 +295,13 @@ class MergeTest(Scratch):
 STAND_IN_VLLM = '''
 """Answers like vLLM's OpenAI server, after checking the command's flags and the bundle layout."""
 import argparse, json, os
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
 for flag in ("--model", "--served-model-name", "--host", "--dtype", "--gpu-memory-utilization", "--max-loras",
-             "--kv-cache-memory-bytes", "--max-lora-rank"):
+             "--kv-cache-memory-bytes", "--max-lora-rank", "--max-expert-lora-rank", "--max-num-seqs",
+             "--compilation-config"):
     parser.add_argument(flag)
 parser.add_argument("--port", type=int)
 parser.add_argument("--max-model-len", type=int)
@@ -292,6 +313,10 @@ adapters = dict(module.split("=", 1) for module in args.lora_modules)
 assert all(Path(path, "adapter_config.json").is_file() for path in adapters.values())
 assert bool(adapters) == args.enable_lora
 names = [args.served_model_name, *adapters]
+if os.environ.get("STAND_IN_VLLM_ARGS"):  # where the test reads the flags the server got
+    Path(os.environ["STAND_IN_VLLM_ARGS"]).write_text(json.dumps(vars(args)))
+print("\\x1b[0;36m(EngineCore pid=1)\\x1b[0;0m \\x1b[32mINFO\\x1b[0m \\x1b[90m[kv_cache_utils.py:1]\\x1b[0m "
+      "GPU KV cache size: 94,471 tokens", flush=True)  # as vLLM logs it, in color
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -320,8 +345,37 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-HTTPServer((args.host, args.port), Handler).serve_forever()
+ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
 '''
+
+
+def write_stand_in_vllm(site: Path, base: Path, version: str | None = None) -> Path:
+    """Write the stand-in vLLM server into ``site``, and a tokenizer into ``base``; return ``site``.
+
+    With ``version``, ``site`` also gets package metadata, so ``serving.vllm_version()`` reports that version.
+    """
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    tokenizer = Tokenizer(models.WordLevel({"Ġthe": 0, "[UNK]": 1}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.save(str(base / "tokenizer.json"))
+    (base / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}))
+    server_module = site / "vllm" / "entrypoints" / "openai" / "api_server.py"
+    server_module.parent.mkdir(parents=True)
+    for package in (server_module.parent, server_module.parent.parent, server_module.parent.parent.parent):
+        (package / "__init__.py").write_text("")
+    server_module.write_text(STAND_IN_VLLM)
+    if version:
+        metadata = site / f"vllm-{version}.dist-info" / "METADATA"
+        metadata.parent.mkdir()
+        metadata.write_text(f"Metadata-Version: 2.1\nName: vllm\nVersion: {version}\n")
+    return site
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 class ExportTest(Scratch):
@@ -457,23 +511,11 @@ class AuditTest(Scratch):
 
 class ServingTest(Scratch):
     def test_local_server_journey_with_a_stand_in_vllm(self):
-        from tokenizers import Tokenizer, models, pre_tokenizers
-
-        tokenizer = Tokenizer(models.WordLevel({"Ġthe": 0, "[UNK]": 1}, unk_token="[UNK]"))
-        tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-        tokenizer.save(str(self.base / "tokenizer.json"))
-        (self.base / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}))
-        server_module = self.root / "site" / "vllm" / "entrypoints" / "openai" / "api_server.py"
-        server_module.parent.mkdir(parents=True)
-        for package in (server_module.parent, server_module.parent.parent, server_module.parent.parent.parent):
-            (package / "__init__.py").write_text("")
-        server_module.write_text(STAND_IN_VLLM)
+        site = write_stand_in_vllm(self.root / "site", self.base)
         merged = self.merge(self.adapter(rank=32, rank_pattern=EXPERT_RANKS), "merged")
         live_adapter = LoraAdapter(self.adapter("live", rank=32, rank_pattern=EXPERT_RANKS), self.base)
         options = serving.ServeOptions("gpt-oss-test", max_model_len=64)
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
+        port = free_port()
         for name, model_dir, adapter in (("merged", merged, None), ("live", self.base, live_adapter)):
             with self.subTest(name), mock.patch.object(serving, "fetch_harmony_vocab", return_value=False):
                 bundle = self.root / f"bundle-{name}"
@@ -482,7 +524,7 @@ class ServingTest(Scratch):
                 command, plan = serving.serving_command(bundle, port, 80 * GIB, options, adapter=adapter)
                 self.assertEqual("--enable-lora" in command, adapter is not None)
                 server = serving.VllmServer(command, cwd=bundle, port=port, log_path=self.root / f"{name}.log")
-                with mock.patch.dict(os.environ, {"PYTHONPATH": str(self.root / "site")}), quiet():
+                with mock.patch.dict(os.environ, {"PYTHONPATH": str(site)}), quiet():
                     server.start(timeout=60)
                 try:
                     with quiet():
@@ -493,6 +535,57 @@ class ServingTest(Scratch):
                 finally:
                     server.stop()
                 self.assertIsNotNone(server.process.poll())
+
+    def test_live_adapter_on_vllm_035_journey_with_a_stand_in_vllm(self):
+        site = write_stand_in_vllm(self.root / "site", self.base)
+        adapter = LoraAdapter(self.adapter("live", rank=32, rank_pattern=EXPERT_RANKS), self.base)
+        options = serving.ServeOptions("gpt-oss-test", max_model_len=64, max_num_seqs=4)
+        bundle, port, flags = self.root / "bundle", free_port(), self.root / "flags.json"
+        with (
+            mock.patch.object(serving, "vllm_has_expert_lora_rank", return_value=True),
+            mock.patch.object(serving, "fetch_harmony_vocab", return_value=False),
+            quiet(),
+        ):
+            serving.prepare_bundle(bundle, self.base, adapter=adapter)
+            command, _ = serving.serving_command(bundle, port, 80 * GIB, options, adapter=adapter, kv_cache_bytes=GIB)
+        for name in ("adapter_config.json", "adapter_model.safetensors"):  # served as trained
+            self.assertEqual((bundle / "adapters/adapter" / name).read_bytes(), (adapter.directory / name).read_bytes())
+        server = serving.VllmServer(command, cwd=bundle, port=port, log_path=self.root / "live.log")
+        with mock.patch.dict(os.environ, {"PYTHONPATH": str(site), "STAND_IN_VLLM_ARGS": str(flags)}), quiet():
+            server.start(timeout=60)
+        try:
+            with quiet():
+                answers = serving.smoke_test(server, options, adapter_name="adapter")
+                batch = serving.batch_test(server, options, "adapter", 4)
+        finally:
+            server.stop()
+        self.assertEqual((answers["adapter"], batch["requests"]), ("1411 (adapter)", 4))
+        got = json.loads(flags.read_text())
+        self.assertEqual(
+            [got[key] for key in ("max_lora_rank", "max_expert_lora_rank", "max_num_seqs", "kv_cache_memory_bytes")],
+            ["32", "8", "4", str(GIB)],
+        )
+
+    def test_expert_lora_rank_needs_vllm_035(self):
+        adapter = LoraAdapter(self.adapter(rank=128, rank_pattern=EXPERT_RANKS), self.base)
+        for version, ranks in {"0.35.0": (128, 8), "0.36.1+cu130": (128, 8), "0.34.2": (128, None)}.items():
+            with self.subTest(version), mock.patch("importlib.metadata.version", return_value=version):
+                self.assertEqual(serving.lora_ranks(adapter), ranks)
+        with mock.patch("importlib.metadata.version", side_effect=importlib.metadata.PackageNotFoundError("vllm")):
+            self.assertIsNone(serving.vllm_version())
+            self.assertEqual(serving.lora_ranks(adapter), (128, None))
+        same = LoraAdapter(self.adapter("same", rank=16), self.base)
+        attention_only = LoraAdapter(self.adapter("attention", rank=16, experts=()), self.base)
+        with mock.patch.object(serving, "vllm_has_expert_lora_rank", return_value=True):
+            self.assertEqual(serving.lora_ranks(same), (16, None))  # no lower rank to give the experts
+            self.assertEqual(serving.lora_ranks(attention_only), (16, None))
+        config = json.loads((self.base / "config.json").read_text())
+        plan = serving.memory_plan(self.base, 80 * GIB, adapter=adapter, max_lora_rank=128, max_expert_lora_rank=8)
+        attention, experts = (
+            serving.lora_buffer_bytes(config, 128, {"attention"}),
+            serving.lora_buffer_bytes(config, 8, {"experts"}),
+        )
+        self.assertEqual(plan.lora, attention + experts)
 
     def test_a_failed_start_reports_the_engine_error_first(self):
         log = self.root / "vllm.log"
@@ -532,6 +625,13 @@ class ServingTest(Scratch):
         self.assertIn("--enable-lora --max-loras 1 --max-lora-rank 128 --lora-modules adapter=adapters/adapter", live)
         few_graphs = serving.vllm_command(3080, options, max_cuda_graph_tokens=64)
         self.assertIn("""--compilation-config '{"max_cudagraph_capture_size": 64}'""", few_graphs)
+        self.assertNotIn("--max-num-seqs", live + few_graphs)
+        tuned = serving.vllm_command(
+            3080, serving.ServeOptions("gpt-oss-120b", max_num_seqs=64), adapters={"adapter": "adapters/adapter"},
+            max_lora_rank=128, max_expert_lora_rank=8,
+        )  # fmt: skip
+        self.assertIn("--max-model-len 16384 --gpu-memory-utilization 0.9 --max-num-seqs 64", tuned)
+        self.assertIn("--max-lora-rank 128 --max-expert-lora-rank 8 --lora-modules adapter=adapters/adapter", tuned)
 
     def test_memory_estimates_match_gpt_oss_120b_on_one_gpu(self):
         lora128 = serving.lora_buffer_bytes(GPT_OSS_120B, 128, {"attention", "experts"})
@@ -555,6 +655,12 @@ class ServingTest(Scratch):
         self.assertEqual(choose_workload("aws", weights, lora128), "GPU_LARGE_RTX")
         self.assertEqual(choose_workload("azure", weights, 0), "GPU_LARGE")
         self.assertIsNone(choose_workload("azure", weights, lora128))  # an 80 GB A100 cannot hold live rank 128
+        # Rank-128 attention and rank-8 experts: 16 GiB of buffers before vLLM 0.35, which fit only the RTX PRO 6000,
+        # and 1.2 GiB with the experts at their own rank, which fit one H100 (measured with vLLM 0.35).
+        split = serving.lora_buffer_bytes(GPT_OSS_120B, 128, {"attention"})
+        split += serving.lora_buffer_bytes(GPT_OSS_120B, 8, {"experts"})
+        self.assertAlmostEqual(split / GIB, 1.17, delta=0.01)
+        self.assertEqual(choose_workload("aws", weights, split), "GPU_XLARGE")
 
     def test_large_merges_are_spread_over_gpus(self):
         h100 = int(79.2 * GIB)
@@ -767,6 +873,33 @@ class ApiTest(Scratch):
             registered.deploy("tiny")
         deploy.assert_called_once_with(client, "tiny", "main.models.tiny", "3", "GPU_XLARGE", scale_to_zero=False)
         self.assertEqual(query.call_args.args[:2], (client, "tiny"))
+
+    def test_live_registers_the_base_with_the_adapter_and_deploy_asks_both(self):
+        with (
+            mock.patch.object(serving, "fetch_harmony_vocab", return_value=False),
+            mock.patch.object(serving, "vllm_has_expert_lora_rank", return_value=True),
+            quiet(),
+        ):
+            adapter = self.adapter(rank=32, rank_pattern=EXPERT_RANKS)
+            inputs = gpt_oss_merge.load(str(self.base), str(adapter), work_dir=self.root / "work")
+            live = inputs.live(adapter_name="lora", workload_type="GPU_XLARGE", max_num_seqs=64, kv_cache_bytes=6 * GIB)
+        self.assertIn("--port 8080", live.entrypoint)
+        self.assertIn(f"--max-num-seqs 64 --kv-cache-memory-bytes {6 * GIB}", live.entrypoint)
+        self.assertIn("--max-lora-rank 32 --max-expert-lora-rank 8 --lora-modules lora=adapters/lora", live.entrypoint)
+        self.assertEqual(sorted(live.artifacts), ["adapters", "model"])
+        with mock.patch("gpt_oss_merge.deploy.register_model", return_value="5") as register, quiet():
+            registered = live.register("main.models.live")
+        self.assertEqual(registered, gpt_oss_merge.Registered("main.models.live", "5", "GPU_XLARGE", "base", "lora"))
+        self.assertEqual(register.call_args.args[::2], ("main.models.live", live.entrypoint))
+        self.assertEqual(register.call_args.kwargs["params"]["max_num_seqs"], 64)
+        with (
+            mock.patch("databricks.sdk.WorkspaceClient", return_value=mock.MagicMock()),
+            mock.patch("gpt_oss_merge.deploy.deploy_endpoint"),
+            mock.patch("gpt_oss_merge.deploy.query", return_value="1411") as query,
+            quiet(),
+        ):
+            registered.deploy("live")
+        self.assertEqual([call.kwargs.get("adapter_name") for call in query.call_args_list], [None, "lora"])
 
 
 class CommandLineTest(Scratch):

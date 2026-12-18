@@ -1,7 +1,8 @@
 # gptoss_srmrmerge
 
 Merge a PEFT LoRA adapter into GPT-OSS while keeping its native MXFP4 expert weights. Then save, register and serve
-the merged model on Databricks.
+the merged model on Databricks. Or serve the adapter live, unmerged, with vLLM 0.35 (see
+[Serve the adapter live](#serve-the-adapter-live)).
 
 GPT-OSS stores its expert weights in MXFP4. Blocks of 32 values share one power-of-two scale, and each value is a
 4-bit code on a coarse grid. A LoRA update is far smaller than one step of that grid, so rounding `W + ΔW` to the
@@ -51,11 +52,13 @@ The differences among the live adapter and its merges are within the test's 95% 
   - `selfcheck` runs numerical checks on the GPU, and `isolated` runs GPU work in child processes.
 - [`notebook/merge.ipynb`](notebook/merge.ipynb): merges, saves, registers and serves. It can also register and
   serve a merge that the job saved.
+- [`notebook/serve_live.ipynb`](notebook/serve_live.ipynb): serves the base model with the adapter applied live by
+  vLLM 0.35, checks it on the notebook's GPU, then registers and serves it.
 - [`yaml/merge.yaml`](yaml/merge.yaml): an AI Runtime job that merges and saves.
-- [`tests/`](tests/): CPU tests on tiny synthetic checkpoints, including a run of the notebook.
+- [`tests/`](tests/): CPU tests on tiny synthetic checkpoints, including runs of both notebooks.
 
-The notebook and the job both run the package from this repository. The Databricks AI environment has everything it
-needs, so neither installs anything.
+The notebooks and the job all run the package from this repository. For the merge notebook and the job, the
+Databricks AI environment has everything they need, so they install nothing. The live notebook installs vLLM 0.35.
 
 ## Use it
 
@@ -149,6 +152,63 @@ Leave out `--endpoint`, or both `--uc-model` and `--endpoint`, to stop after an 
 
 Query the endpoint with any OpenAI client, as the notebook's last cell does; `model` is the endpoint's name.
 
+## Serve the adapter live
+
+[`notebook/serve_live.ipynb`](notebook/serve_live.ipynb) serves the base model with the adapter applied by vLLM at
+request time, unmerged. One endpoint serves both: requests whose `model` is the adapter's name get the adapter, the
+others get the base model. The expert update is not rounded to MXFP4, and another adapter needs only a new
+registration. Live LoRA costs throughput, though.
+
+It needs vLLM 0.35 or later. Earlier versions size the LoRA buffers of every module, the 128 experts of each layer
+included, by the adapter's largest rank. vLLM 0.35 sizes the experts' buffers by their own rank
+(`--max-expert-lora-rank`), and applies PEFT's `rank_pattern` and `alpha_pattern` itself. An adapter with rank-128
+attention and rank-8 experts then needs 1.2 GiB of buffers instead of 16 GiB, and fits one H100 next to the 61 GiB
+base. The package reads the installed vLLM's version. With 0.35 or later it serves the adapter as trained and sets
+the experts' rank. With an older vLLM it serves a copy with each target's scale folded in, as before.
+
+```python
+inputs = gpt_oss_merge.load("openai/gpt-oss-120b", "/Volumes/main/models/adapter")
+live = inputs.live(adapter_name="adapter", max_num_seqs=64, kv_cache_bytes=int(6.5 * 2**30))
+live.verify()  # vLLM on this GPU with the endpoint's settings: every route, then one full batch
+live.register("main.models.gpt_oss_120b_live").deploy("gpt-oss-120b-live")
+```
+
+Run the notebook on serverless GPU compute with one H100 and the standard environment, `Standard v6`. The AI
+environment ships vLLM 0.24, so the notebook's first cell installs vLLM 0.35 instead. Its settings:
+
+- `1 Base model`, `2 LoRA adapter`: as for the merge notebook. The adapter is PEFT's output.
+- `3 Adapter name`: the `model` that requests name to get the adapter.
+- `4 Max requests at once`: vLLM's `--max-num-seqs`, 64 by default. Requests beyond it wait in vLLM's queue.
+- `5 KV cache GiB`: vLLM's `--kv-cache-memory-bytes`, 6.5 GiB by default (about 94,000 tokens), which fits one H100
+  next to the base and an adapter like the one above. `auto` takes the package's estimate, 2 GiB when the GPU is
+  nearly full.
+- `6 Endpoint GPU`: `auto` picks the smallest single GPU that holds the base and the LoRA buffers.
+- `7 Register as UC model`, `8 Deploy to endpoint`: as for the merge notebook. Leave them empty to stop earlier.
+
+Before registering, the notebook starts vLLM on its own GPU with the endpoint's settings. It checks every route, then
+sends one full batch: `4 Max requests at once` requests of 1,024 + 256 tokens at once. A KV cache or batch the GPU
+cannot hold fails there, not on the endpoint.
+
+**What one H100 endpoint holds.** These numbers come from a `GPU_XLARGE` endpoint running the vLLM command of the
+notebook's defaults, measured with [AIPerf](https://docs.nvidia.com/nim/benchmarking/llm/latest/index.html) from a
+notebook in the same region. Each request had a different 1,091-token prompt and exactly 256 generated tokens, and was
+streamed. The adapter had rank-128 attention and rank-8 experts, with random factors. Not one of 1,728 adapter requests
+and 1,024 base-model requests failed or was rate limited.
+
+| Requests in flight | Adapter: requests/s | tokens/s | latency p50 / p95 | first token p50 | Base model: tokens/s | latency p50 |
+|---:|---:|---:|---|---:|---:|---:|
+| 1 | 0.5 | 129 | 1.9 / 2.0 s | 0.14 s | 203 | 1.3 s |
+| 8 | 2.5 | 629 | 3.2 / 3.3 s | 0.49 s | 856 | 2.4 s |
+| 32 | 5.4 | 1,373 | 5.9 / 6.1 s | 1.7 s | 1,762 | 4.6 s |
+| 64 | 7.2 | 1,847 | 8.8 / 10.3 s | 2.3 s | 2,331 | 7.0 s |
+| 128 | 7.2 | 1,850 | 17.6 / 18.9 s | 10.5 s | 2,345 | 13.9 s |
+
+One endpoint replica holds about 7 adapter requests per second of this size, and the base model 9. Past 64 requests in
+flight, `--max-num-seqs 64` keeps throughput there, and the extra requests wait for their first token. The same
+measurements on the notebook's own H100, without the endpoint, gave the same throughput within about 2%. With no limit,
+at 128 requests in flight, vLLM's throughput fell to 1,046 tokens/s and each token took 100 ms instead of 27 ms: the
+batch outgrew the KV cache and the CUDA graphs, which are captured for batches of up to 64.
+
 ## Tests
 
 ```bash
@@ -157,7 +217,8 @@ python -m unittest discover -s tests  # CPU, tiny synthetic checkpoints, under t
 ruff check . && ruff format --check .
 ```
 
-The tests run the notebook on the CPU, and check the job's command against the command line. They also check that
+The tests run both notebooks on the CPU, the live one against a stand-in vLLM server, and check the job's command
+against the command line. They also check that
 `reference_mxfp4.py` and `reference_matched.py` are byte-identical to the research merger they were copied from,
 using the hashes in `gpt_oss_merge/provenance.json`.
 
@@ -168,3 +229,8 @@ place: every file's SHA-256 and twelve targets recomputed from the base and adap
 endpoint's settings. From this repository's layout, as a Git folder on AWS, `yaml/merge.yaml` and
 `notebook/merge.ipynb` each merged the same model again, byte-identical in every file. The notebook then registered
 the job's saved merge and served it on a new endpoint, which answered.
+
+`notebook/serve_live.ipynb` ran on one H100 on AWS from this layout, with the base from Hugging Face and the adapter
+above from a volume. With `4 Max requests at once` at 32 and the later settings empty, it installed vLLM 0.35, checked
+every route and served a batch of 32, then stopped. With 64, it checked a batch of 64, registered the version and
+served it on a new endpoint, where the base model and the adapter each answered, in 29 minutes in all.

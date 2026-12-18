@@ -9,6 +9,7 @@ tokenizer files GPT-OSS's chat format loads at startup, so the endpoint needs no
 from __future__ import annotations
 
 import gc
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -19,6 +20,7 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,10 +28,11 @@ from typing import Any
 import requests
 from transformers import AutoTokenizer
 
-from .adapter import LoraAdapter, link_or_copy, write_vllm_adapter
+from .adapter import LoraAdapter, copy_peft_adapter, link_or_copy, write_vllm_adapter
 from .checkpoints import GIB
 
 VLLM_LORA_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)  # the values vLLM accepts for --max-lora-rank
+EXPERT_LORA_RANK_VLLM = (0, 35)  # the first vLLM with --max-expert-lora-rank
 HARMONY_VOCAB_URL = "https://openaipublic.blob.core.windows.net/encodings/"
 HARMONY_VOCAB_FILES = ("o200k_base.tiktoken", "cl100k_base.tiktoken")
 # Memory beyond weights and LoRA buffers that a 16K-context server needs: activations, CUDA graphs, a minimal KV cache.
@@ -56,6 +59,7 @@ class ServeOptions:
     gpu_memory_utilization: float = 0.90
     tensor_parallel_size: int = 1
     pipeline_parallel_size: int = 1
+    max_num_seqs: int | None = None  # requests vLLM runs at once; more wait in its queue. None: vLLM's default
     extra_args: tuple[str, ...] = ()
 
     @property
@@ -71,12 +75,39 @@ def vllm_lora_rank(rank: int) -> int:
     raise ValueError(f"vLLM serves LoRA ranks up to {VLLM_LORA_RANKS[-1]}, not {rank}; serve the merged model")
 
 
+def vllm_version() -> tuple[int, ...] | None:
+    """Return the installed vLLM's version as numbers, such as (0, 35, 0), or None if vLLM is not installed."""
+    try:
+        version = importlib.metadata.version("vllm")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    return tuple(int(number) for number in re.findall(r"\d+", version.split("+")[0])[:3])
+
+
+def vllm_has_expert_lora_rank() -> bool:
+    """Return whether the installed vLLM sizes the experts' LoRA buffers by their own rank (0.35 and later).
+
+    Earlier versions size every module's buffers, all 128 experts of every layer included, by ``--max-lora-rank``:
+    an adapter with rank-128 attention and rank-8 experts takes 16 GiB of buffers there, and 1.2 GiB on 0.35.
+    """
+    version = vllm_version()
+    return version is not None and version >= EXPERT_LORA_RANK_VLLM
+
+
+def lora_ranks(adapter: LoraAdapter) -> tuple[int, int | None]:
+    """Return ``--max-lora-rank`` and, where vLLM has it and it is lower, ``--max-expert-lora-rank`` for the adapter."""
+    rank = vllm_lora_rank(adapter.max_rank)
+    expert_rank = adapter.expert_rank if vllm_has_expert_lora_rank() else None
+    return rank, expert_rank if expert_rank is not None and expert_rank < rank else None
+
+
 def vllm_command(
     port: int,
     options: ServeOptions,
     *,
     adapters: dict[str, str] | None = None,
     max_lora_rank: int | None = None,
+    max_expert_lora_rank: int | None = None,
     kv_cache_bytes: int | None = None,
     max_cuda_graph_tokens: int | None = None,
     harmony_vocab: bool = True,
@@ -100,6 +131,8 @@ def vllm_command(
         args += ["--tensor-parallel-size", str(options.tensor_parallel_size)]
     if options.pipeline_parallel_size > 1:
         args += ["--pipeline-parallel-size", str(options.pipeline_parallel_size)]
+    if options.max_num_seqs:
+        args += ["--max-num-seqs", str(options.max_num_seqs)]
     if kv_cache_bytes:
         args += ["--kv-cache-memory-bytes", str(kv_cache_bytes)]
     if max_cuda_graph_tokens:
@@ -107,6 +140,8 @@ def vllm_command(
     if adapters:
         modules = [f"{name}={folder}" for name, folder in adapters.items()]
         args += ["--enable-lora", "--max-loras", str(len(adapters)), "--max-lora-rank", str(max_lora_rank)]
+        if max_expert_lora_rank:
+            args += ["--max-expert-lora-rank", str(max_expert_lora_rank)]
         args += ["--lora-modules", *modules]
     return " ".join(env + [shlex.quote(arg) for arg in args + list(options.extra_args)])
 
@@ -126,14 +161,18 @@ def serving_command(
     With ``kv_cache_bytes="auto"``, the KV cache is sized as ``MemoryPlan.kv_cache_bytes`` says. When live LoRA leaves
     little room, the command also limits the CUDA graphs vLLM captures, as ``MemoryPlan.cuda_graph_tokens`` says.
     """
-    rank = vllm_lora_rank(adapter.max_rank) if adapter else 0
-    plan = memory_plan(Path(bundle) / "model", gpu_bytes, adapter=adapter, max_lora_rank=rank, gpus=options.gpus)
+    rank, expert_rank = lora_ranks(adapter) if adapter else (0, None)
+    plan = memory_plan(
+        Path(bundle) / "model", gpu_bytes, adapter=adapter, max_lora_rank=rank, max_expert_lora_rank=expert_rank,
+        gpus=options.gpus,
+    )  # fmt: skip
     vocab = all((Path(bundle) / "harmony_vocab" / name).is_file() for name in HARMONY_VOCAB_FILES)
     command = vllm_command(
         port,
         options,
         adapters={adapter_name: f"adapters/{adapter_name}"} if adapter else None,
         max_lora_rank=rank or None,
+        max_expert_lora_rank=expert_rank,
         kv_cache_bytes=plan.kv_cache_bytes if kv_cache_bytes == "auto" else kv_cache_bytes,
         max_cuda_graph_tokens=plan.cuda_graph_tokens,
         harmony_vocab=vocab,
@@ -148,7 +187,8 @@ def prepare_bundle(
 
     ``model`` holds hard links to the files of ``model_dir`` (copies if it is on another file system): MLflow logs
     regular files but not linked folders. With ``adapter``, ``adapters/<adapter_name>`` holds a copy of the adapter
-    prepared for vLLM (see ``write_vllm_adapter``).
+    for the installed vLLM: as trained for vLLM 0.35 and later (``copy_peft_adapter``), else prepared for it
+    (``write_vllm_adapter``).
     """
     bundle = Path(bundle)
     model = bundle / "model"
@@ -160,7 +200,8 @@ def prepare_bundle(
             link_or_copy(path, model / path.name)
     artifacts = {"model": model}
     if adapter is not None:
-        description = write_vllm_adapter(adapter, bundle / "adapters" / adapter_name)
+        write = copy_peft_adapter if vllm_has_expert_lora_rank() else write_vllm_adapter
+        description = write(adapter, bundle / "adapters" / adapter_name)
         print(f"Adapter prepared for vLLM: {json.dumps({k: v for k, v in description.items() if k != 'source'})}")
         artifacts["adapters"] = bundle / "adapters"
     if fetch_harmony_vocab(bundle / "harmony_vocab"):
@@ -236,15 +277,27 @@ class MemoryPlan:
 
 
 def memory_plan(
-    model_dir: Path, gpu_bytes: int, *, adapter: LoraAdapter | None = None, max_lora_rank: int = 0, gpus: int = 1
+    model_dir: Path,
+    gpu_bytes: int,
+    *,
+    adapter: LoraAdapter | None = None,
+    max_lora_rank: int = 0,
+    max_expert_lora_rank: int | None = None,
+    gpus: int = 1,
 ) -> MemoryPlan:
-    """Estimate the GPU memory of serving ``model_dir``, with ``adapter`` attached live if given."""
+    """Estimate the GPU memory of serving ``model_dir``, with ``adapter`` attached live if given.
+
+    The experts' buffers are sized by ``max_expert_lora_rank`` if given, else by ``max_lora_rank`` like the rest.
+    """
     weights = sum(path.stat().st_size for path in Path(model_dir).glob("*.safetensors"))
     if adapter is None:
         return MemoryPlan(weights, 0, gpu_bytes, gpus)
     config = json.loads((Path(model_dir) / "config.json").read_text())
     kinds = {target.kind for target in adapter.targets.values()}
-    return MemoryPlan(weights, lora_buffer_bytes(config, max_lora_rank, kinds), gpu_bytes, gpus)
+    lora = lora_buffer_bytes(config, max_lora_rank, kinds - {"experts"})
+    if "experts" in kinds:
+        lora += lora_buffer_bytes(config, max_expert_lora_rank or max_lora_rank, {"experts"})
+    return MemoryPlan(weights, lora, gpu_bytes, gpus)
 
 
 def parallel_layout(plan_for, gpus_available: int) -> tuple[int, int]:
@@ -414,6 +467,38 @@ def smoke_test(server: VllmServer, options: ServeOptions, *, adapter_name: str |
         raise AssertionError(f"The full-context request did not run as sent: {prefill['usage']}")
     print(f"Decoded 8 tokens and prefilled {options.max_model_len - 1} tokens with model={model}")
     return results
+
+
+def batch_test(
+    server: VllmServer, options: ServeOptions, model: str, concurrency: int, *, prompt_tokens: int = 1024,
+    max_tokens: int = 256,
+) -> dict:  # fmt: skip
+    """Send ``concurrency`` requests at once and check that every one generates ``max_tokens`` tokens.
+
+    Each prompt is ``prompt_tokens`` tokens long and starts with a different token, so the prefix cache shares
+    nothing. At ``options.max_num_seqs`` concurrency the batch is as large as the server runs: a KV cache or CUDA
+    graph setting that cannot hold it fails here rather than on the endpoint. Returns the throughput.
+    """
+    vocabulary = AutoTokenizer.from_pretrained(server.cwd / "model")
+    token = vocabulary.encode(" the", add_special_tokens=False)[0]
+    max_tokens = min(max_tokens, options.max_model_len // 2)
+    length = min(prompt_tokens, options.max_model_len - max_tokens - 1)
+
+    def one(index: int) -> dict:
+        prompt = [index % len(vocabulary)] + [token] * (length - 1)
+        return _completion(server, model, prompt, max_tokens=max_tokens, min_tokens=max_tokens, ignore_eos=True)
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(concurrency) as pool:
+        replies = list(pool.map(one, range(concurrency)))
+    seconds = time.monotonic() - started
+    generated = [reply["usage"]["completion_tokens"] for reply in replies]
+    if set(generated) != {max_tokens} or not server.ready():
+        raise AssertionError(f"Expected {max_tokens} tokens from each request, got {sorted(set(generated))}")
+    result = {"requests": concurrency, "seconds": round(seconds, 1), "tokens_per_s": round(sum(generated) / seconds)}
+    print(f"{concurrency} requests at once of {length} + {max_tokens} tokens, model={model}: all answered in "
+          f"{seconds:.1f} s, {result['tokens_per_s']} generated tokens/s")  # fmt: skip
+    return result
 
 
 def _completion(server: VllmServer, model: str, prompt: list[int], **params) -> dict:

@@ -12,6 +12,10 @@
 
     gpt_oss_merge.load_merged("/Volumes/main/models/merged-mr")  # a saved merge, to register without merging again
 
+    live = inputs.live(adapter_name="adapter", max_num_seqs=64)  # or serve the adapter live, unmerged
+    live.verify()  # on this GPU: the endpoint's routes and one full batch
+    live.register("main.models.gpt_oss_120b_live").deploy("gpt-oss-120b-live")
+
 ``python -m gpt_oss_merge --base ... --adapter ... --output ... --uc-model ... --endpoint ...`` runs the same steps.
 
 - ``api``: the steps above. ``cli``: the command line.
@@ -27,6 +31,6 @@
   byte-identical to the tested research code (see ``provenance.json``).
 """
 
-from .api import METHODS, Inputs, Merged, Registered, check, default_work_dir, load, load_merged
+from .api import METHODS, Inputs, Live, Merged, Registered, check, default_work_dir, load, load_merged
 
-__all__ = ["METHODS", "Inputs", "Merged", "Registered", "check", "default_work_dir", "load", "load_merged"]
+__all__ = ["METHODS", "Inputs", "Live", "Merged", "Registered", "check", "default_work_dir", "load", "load_merged"]

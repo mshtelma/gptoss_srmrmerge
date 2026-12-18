@@ -1,12 +1,14 @@
-"""Tests that the notebook and the AI Runtime job run the package in this repository.
+"""Tests that the notebooks and the AI Runtime job run the package in this repository.
 
-The notebook test runs every cell on the CPU, on tiny checkpoints: once to merge and save, once to load the saved
-merge. It needs nbclient and ipykernel (the ``test`` extra), and is skipped without them.
+The notebook tests run every cell on the CPU, on tiny checkpoints. The merge notebook runs once to merge and save,
+once to load the saved merge. The live-LoRA notebook runs against a stand-in vLLM server that reports version 0.35,
+and stops before registering. They need nbclient and ipykernel (the ``test`` extra), and are skipped without them.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shlex
 import subprocess
@@ -20,6 +22,9 @@ import yaml
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY))
+sys.path.insert(0, str(REPOSITORY / "tests"))  # test_gpt_oss_merge, however the tests are started
+
+from test_gpt_oss_merge import EXPERT_RANKS, GIB, write_stand_in_vllm  # noqa: E402
 
 from gpt_oss_merge import cli  # noqa: E402
 from gpt_oss_merge.fixtures import write_random_adapter, write_tiny_base  # noqa: E402
@@ -27,6 +32,8 @@ from gpt_oss_merge.records import completed_merge  # noqa: E402
 
 JOB = REPOSITORY / "yaml" / "merge.yaml"
 NOTEBOOK = REPOSITORY / "notebook" / "merge.ipynb"
+LIVE_NOTEBOOK = REPOSITORY / "notebook" / "serve_live.ipynb"
+NOTEBOOK_TOOLS = importlib.util.find_spec("nbclient") and importlib.util.find_spec("ipykernel")
 
 
 class JobTest(unittest.TestCase):
@@ -56,9 +63,27 @@ class JobTest(unittest.TestCase):
         merged.register.assert_not_called()
 
 
-@unittest.skipUnless(
-    importlib.util.find_spec("nbclient") and importlib.util.find_spec("ipykernel"), "needs nbclient and ipykernel"
-)
+def run_notebook(test: unittest.TestCase, path: Path, settings: dict[str, str]) -> str:
+    """Run the notebook's cells, except those tagged install, in its folder as Databricks does; return their output.
+
+    Without the repository on PYTHONPATH, the kernel finds the package only through the notebook's own import cell.
+    """
+    import nbformat
+    from nbclient import NotebookClient
+
+    notebook = nbformat.read(path, as_version=4)
+    notebook.cells = [cell for cell in notebook.cells if "install" not in cell.metadata.get("tags", [])]
+    notebook.cells.append(nbformat.v4.new_code_cell("print('package:', gpt_oss_merge.__file__)"))
+    environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    with mock.patch.dict(os.environ, {**environment, **settings}, clear=True):
+        client = NotebookClient(notebook, timeout=900, resources={"metadata": {"path": str(path.parent)}})
+        client.execute()
+    output = "".join(item.get("text", "") for cell in notebook.cells for item in cell.get("outputs", []))
+    test.assertIn(f"package: {REPOSITORY / 'gpt_oss_merge' / '__init__.py'}", output)
+    return output
+
+
+@unittest.skipUnless(NOTEBOOK_TOOLS, "needs nbclient and ipykernel")
 class NotebookTest(unittest.TestCase):
     def test_merges_saves_and_loads_the_saved_merge_with_the_repository_package(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -77,30 +102,63 @@ class NotebookTest(unittest.TestCase):
                 "GPT_OSS_DEVICE": "cpu",
                 "GPT_OSS_WORK_DIR": str(scratch / "work"),
             }
-            output = self.run_notebook(settings)
+            output = run_notebook(self, NOTEBOOK, settings)
             self.assertIn(f"Copied and verified 6 files in {saved}", output)
             self.assertIsNotNone(completed_merge(saved))
 
             elsewhere = scratch / "elsewhere"
-            output = self.run_notebook({**settings, "GPT_OSS_MERGED": str(saved), "GPT_OSS_WORK_DIR": str(elsewhere)})
+            output = run_notebook(
+                self, NOTEBOOK, {**settings, "GPT_OSS_MERGED": str(saved), "GPT_OSS_WORK_DIR": str(elsewhere)}
+            )
             self.assertIn(f"Copied and verified 6 files in {elsewhere / 'merged-sr'}", output)
             self.assertIn(f"Skipped: the merge is saved in {saved}", output)
 
-    def run_notebook(self, settings: dict[str, str]) -> str:
-        """Run every cell in the notebook's folder, as Databricks does, and return what the cells printed."""
-        import nbformat
-        from nbclient import NotebookClient
 
-        notebook = nbformat.read(NOTEBOOK, as_version=4)
-        notebook.cells.append(nbformat.v4.new_code_cell("print('package:', gpt_oss_merge.__file__)"))
-        # Without PYTHONPATH, the kernel finds the package only through the notebook's own import cell.
-        environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
-        with mock.patch.dict(os.environ, {**environment, **settings}, clear=True):
-            client = NotebookClient(notebook, timeout=900, resources={"metadata": {"path": str(NOTEBOOK.parent)}})
-            client.execute()
-        output = "".join(item.get("text", "") for cell in notebook.cells for item in cell.get("outputs", []))
-        self.assertIn(f"package: {REPOSITORY / 'gpt_oss_merge' / '__init__.py'}", output)
-        return output
+@unittest.skipUnless(NOTEBOOK_TOOLS, "needs nbclient and ipykernel")
+class LiveNotebookTest(unittest.TestCase):
+    def test_lays_out_and_checks_the_live_adapter_then_stops_before_registering(self):
+        ranks = {name: 4 for name in EXPERT_RANKS}
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            base = write_tiny_base(scratch / "base", layers=2, experts=4, hidden=64)
+            adapter = write_random_adapter(base, scratch / "adapter", rank=16, layers=(0, 1), rank_pattern=ranks)
+            site = write_stand_in_vllm(scratch / "site", base, version="0.35.0")  # on PYTHONPATH, with no package
+            work, flags = scratch / "work", scratch / "flags.json"
+            vocabulary = work / "serve-live" / "harmony_vocab"  # present, so nothing is downloaded
+            vocabulary.mkdir(parents=True)
+            for name in ("o200k_base.tiktoken", "cl100k_base.tiktoken"):
+                (vocabulary / name).write_text("stand-in")
+            settings = {
+                "GPT_OSS_BASE": str(base),
+                "GPT_OSS_ADAPTER": str(adapter),
+                "GPT_OSS_ADAPTER_NAME": "lora",
+                "GPT_OSS_MAX_NUM_SEQS": "8",
+                "GPT_OSS_KV_CACHE_GIB": "0.5",
+                "GPT_OSS_WORKLOAD_TYPE": "GPU_XLARGE",
+                "GPT_OSS_UC_MODEL": "",
+                "GPT_OSS_ENDPOINT": "",
+                "GPT_OSS_MAX_MODEL_LEN": "64",
+                "GPT_OSS_WORK_DIR": str(work),
+                "PYTHONPATH": str(site),
+                "STAND_IN_VLLM_ARGS": str(flags),
+            }
+            output = run_notebook(self, LIVE_NOTEBOOK, settings)
+            self.assertIn("vLLM 0.35.0", output)
+            self.assertIn("\nGPU KV cache size: 94,471 tokens\n", output)  # vLLM's log line, without its colors
+            self.assertIn("--max-lora-rank 16 --max-expert-lora-rank 4 --lora-modules lora=adapters/lora", output)
+            self.assertIn("8 requests at once of 31 + 32 tokens, model=lora: all answered", output)
+            self.assertIn("Skipped: set 7 Register as UC model", output)
+            self.assertIn("Skipped: set 8 Deploy to endpoint", output)
+            served = json.loads(flags.read_text())
+            self.assertEqual((served["max_num_seqs"], served["max_expert_lora_rank"]), ("8", "4"))
+            self.assertEqual((served["port"], served["kv_cache_memory_bytes"]), (3080, str(GIB // 2)))
+            as_trained = work / "serve-live" / "adapters" / "lora" / "adapter_config.json"
+            self.assertEqual(as_trained.read_bytes(), (adapter / "adapter_config.json").read_bytes())
+
+            # Empty: vLLM's own limit; auto: the package's KV cache estimate.
+            run_notebook(self, LIVE_NOTEBOOK, {**settings, "GPT_OSS_MAX_NUM_SEQS": "", "GPT_OSS_KV_CACHE_GIB": "auto"})
+            served = json.loads(flags.read_text())
+            self.assertEqual((served["max_num_seqs"], served["kv_cache_memory_bytes"]), (None, None))
 
 
 if __name__ == "__main__":

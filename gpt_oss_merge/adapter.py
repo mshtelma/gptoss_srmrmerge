@@ -89,6 +89,11 @@ class LoraAdapter:
     def max_rank(self) -> int:
         return max(target.rank for target in self.targets.values())
 
+    @property
+    def expert_rank(self) -> int | None:
+        """Return the largest rank of the expert targets, or None if the adapter adapts no experts."""
+        return max((target.rank for target in self.targets.values() if target.kind == "experts"), default=None)
+
     def load(self, target: LoraTarget) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the target's factors on the CPU; expert factors as ``A: [E, r, in]`` and ``B: [E, out, r]``."""
         a, b = self.read(target.lora_a), self.read(target.lora_b)
@@ -238,7 +243,8 @@ def write_vllm_adapter(adapter: LoraAdapter, destination: Path) -> dict:
     destination = Path(destination)
     marker = destination / VLLM_MARKER
     source = {"adapter": str(adapter.directory), "files_sha256": adapter.file_hashes}
-    if marker.exists() and (existing := json.loads(marker.read_text()))["source"] == source:
+    existing = json.loads(marker.read_text()) if marker.exists() else {}
+    if existing.get("source") == source and not existing.get("as_trained"):
         return existing
     if destination.exists():
         shutil.rmtree(destination)
@@ -305,6 +311,37 @@ def write_vllm_adapter(adapter: LoraAdapter, destination: Path) -> dict:
         "folded_scales": folded,
         "zero_filled": zero_filled,
         "factor_bytes_unchanged": unchanged,
+    }
+    marker.write_text(json.dumps(description, indent=2))
+    return description
+
+
+def copy_peft_adapter(adapter: LoraAdapter, destination: Path) -> dict:
+    """Copy the adapter as PEFT wrote it, for vLLM 0.35 and later, and return the copy's description.
+
+    Those versions scale each target by its own rank and alpha, as PEFT does (rank_pattern, alpha_pattern), and size
+    the experts' LoRA buffers by the experts' rank, so the adapter is served as trained. vLLM reads one
+    ``adapter_model.safetensors``.
+    """
+    shards = sorted({info.shard for info in adapter.tensors.values()})
+    if shards != ["adapter_model.safetensors"]:
+        raise ValueError(f"vLLM reads one adapter_model.safetensors; {adapter.directory} has {', '.join(shards)}")
+    destination = Path(destination)
+    marker = destination / VLLM_MARKER
+    source = {"adapter": str(adapter.directory), "files_sha256": adapter.file_hashes}
+    existing = json.loads(marker.read_text()) if marker.exists() else {}
+    if existing.get("source") == source and existing.get("as_trained"):
+        return existing
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    for name in ("adapter_config.json", "adapter_model.safetensors"):
+        link_or_copy(adapter.directory / name, destination / name)
+    description = {
+        "source": source,
+        "as_trained": True,
+        "max_rank": adapter.max_rank,
+        "expert_rank": adapter.expert_rank,
     }
     marker.write_text(json.dumps(description, indent=2))
     return description

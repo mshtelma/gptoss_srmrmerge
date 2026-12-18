@@ -16,8 +16,9 @@ from pathlib import Path
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import NotFound
 
+from .adapter import LoraAdapter
 from .checkpoints import GIB
-from .serving import HttpError, MemoryPlan, chat, memory_plan
+from .serving import HttpError, MemoryPlan, chat, lora_ranks, memory_plan
 
 # GPU memory of the single-GPU workload types that can hold GPT-OSS 120B, as CUDA reports it.
 WORKLOAD_GPU_BYTES = {
@@ -50,12 +51,18 @@ def choose_workload(cloud: str, weights: int, lora: int) -> str | None:
     return None
 
 
-def endpoint_workload(client: WorkspaceClient, bundle: Path, requested: str = "auto") -> str | None:
-    """Return ``requested``, or for "auto" the smallest workload type that holds the bundle's model, or None."""
+def endpoint_workload(
+    client: WorkspaceClient, bundle: Path, requested: str = "auto", *, adapter: LoraAdapter | None = None
+) -> str | None:
+    """Return ``requested``, or for "auto" the smallest workload type that holds the bundle's model, or None.
+
+    With ``adapter``, served live, the GPU must also hold its LoRA buffers.
+    """
     if requested != "auto":
         return requested
-    weights = memory_plan(Path(bundle) / "model", 0).weights  # the weights only, whatever the GPU
-    return choose_workload(cloud_of(client), weights, 0)
+    rank, expert_rank = lora_ranks(adapter) if adapter else (0, None)
+    plan = memory_plan(Path(bundle) / "model", 0, adapter=adapter, max_lora_rank=rank, max_expert_lora_rank=expert_rank)
+    return choose_workload(cloud_of(client), plan.weights, plan.lora)  # the sizes do not depend on the GPU
 
 
 def register_model(

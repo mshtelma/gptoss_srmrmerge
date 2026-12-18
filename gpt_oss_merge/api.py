@@ -7,14 +7,16 @@
     model.deploy("gpt-oss-120b-mr")
 
 ``load_merged("/Volumes/main/models/merged-mr")`` opens a saved merge, for example one an AI Runtime job saved, to
-register and serve it without merging again. The notebooks and the command line (``cli``) run these steps. The GPU
-work runs in child processes (``isolated``), so the calling process holds no GPU memory afterwards and a vLLM server
-can start on an empty GPU.
+register and serve it without merging again. ``inputs.live()`` serves the base with the adapter applied live instead,
+unmerged: ``live.verify()`` runs it on this GPU, and ``live.register(uc_model)`` registers it like a merge. The
+notebooks and the command line (``cli``) run these steps. The GPU work runs in child processes (``isolated``), so the
+calling process holds no GPU memory afterwards and a vLLM server can start on an empty GPU.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -144,6 +146,112 @@ class Inputs:
             raise RuntimeError(f"The audit of {path} failed; delete it and merge again")
         return Merged(method, path, record, audit, self.work_dir)
 
+    def live(
+        self,
+        *,
+        adapter_name: str = "adapter",
+        workload_type: str = "auto",
+        served_model_name: str | None = None,
+        max_model_len: int = 16384,
+        max_num_seqs: int | None = None,
+        kv_cache_bytes: int | str | None = "auto",
+    ) -> Live:
+        """Lay out the base model and the adapter, unmerged, for vLLM to apply the adapter live, and size the server.
+
+        Requests get the adapter with ``model=adapter_name`` and the base model with its own name. With vLLM 0.35 or
+        later installed, the adapter is served as trained and the experts' LoRA buffers are sized by the experts'
+        rank: an adapter with rank-128 attention and rank-8 experts then fits one H100. Older versions size every
+        buffer by the largest rank. ``workload_type`` "auto" picks the smallest endpoint GPU that holds the base and
+        the buffers. ``max_num_seqs`` caps the requests vLLM runs at once (the rest wait in its queue), and
+        ``kv_cache_bytes`` sets its KV cache: "auto" as ``MemoryPlan.kv_cache_bytes`` says, None to let vLLM size it.
+        """
+        from .deploy import endpoint_workload
+        from .serving import ServeOptions, prepare_bundle, serving_command
+
+        bundle = self.work_dir / "serve-live"
+        artifacts = prepare_bundle(bundle, self.base.path, adapter=self.adapter, adapter_name=adapter_name)
+        workload = workload_type
+        if workload_type == "auto":
+            from databricks.sdk import WorkspaceClient
+
+            workload = endpoint_workload(WorkspaceClient(), bundle, "auto", adapter=self.adapter)
+        if workload is None:
+            raise ValueError("No single endpoint GPU holds the base model and this adapter's LoRA buffers")
+        gpu_bytes = _gpu_bytes(workload)
+        name = served_model_name or Path(self.base.source.rstrip("/")).name
+        options = ServeOptions(name, max_model_len, gpu_memory_utilization=0.95, max_num_seqs=max_num_seqs)
+        entrypoint, plan = serving_command(
+            bundle, 8080, gpu_bytes, options, adapter=self.adapter, adapter_name=adapter_name,
+            kv_cache_bytes=kv_cache_bytes,
+        )  # fmt: skip
+        print(f"Endpoint GPU {workload}: {plan.describe()}")
+        print(f"Entrypoint: {entrypoint}")
+        return Live(self, bundle, artifacts, adapter_name, workload, gpu_bytes, options, kv_cache_bytes, entrypoint)
+
+
+@dataclass(frozen=True)
+class Live:
+    """The base model and an adapter laid out for vLLM to serve the adapter live, and the endpoint's vLLM command."""
+
+    inputs: Inputs
+    bundle: Path
+    artifacts: dict[str, Path]  # what register logs: the base model, the adapter and the chat-format vocabulary
+    adapter_name: str
+    workload_type: str
+    gpu_bytes: int
+    options: Any  # serving.ServeOptions
+    kv_cache_bytes: int | str | None
+    entrypoint: str
+
+    def verify(self, *, port: int = 3080, concurrency: int | None = None) -> dict:
+        """Serve the bundle on this GPU as the endpoint will, check the routes it uses, then send one full batch.
+
+        The batch has ``concurrency`` requests of 1,024 + 256 tokens, by default ``max_num_seqs`` (8 if unset): a KV
+        cache or batch size the GPU cannot hold fails here, before registering. Run it on the endpoint's GPU type, an
+        H100 for ``GPU_XLARGE``. The server is stopped afterwards. Returns the answers and the batch's throughput.
+        """
+        from .serving import VllmServer, batch_test, serving_command, smoke_test
+
+        command, _ = serving_command(
+            self.bundle, port, self.gpu_bytes, self.options, adapter=self.inputs.adapter,
+            adapter_name=self.adapter_name, kv_cache_bytes=self.kv_cache_bytes,
+        )  # fmt: skip
+        log = self.bundle.parent / "vllm-live.log"
+        server = VllmServer(command, cwd=self.bundle, port=port, log_path=log)
+        server.start()
+        try:
+            for line in log.read_text(errors="replace").splitlines():
+                if "Model loading took" in line or "GPU KV cache size" in line:
+                    print(re.sub(r"\x1b\[[0-9;]*m", "", line).split("] ", 1)[-1])  # the message, without colors
+            answers = smoke_test(server, self.options, adapter_name=self.adapter_name)
+            batch = batch_test(server, self.options, self.adapter_name, concurrency or self.options.max_num_seqs or 8)
+        finally:
+            server.stop()
+        return {"answers": answers, "batch": batch}
+
+    def register(self, uc_model: str) -> Registered:
+        """Register the base model and the adapter as a new version of ``uc_model`` that an endpoint can serve.
+
+        As for a merge (``Merged.register``): run it in a serverless GPU notebook, which MLflow packs into the version,
+        vLLM included, and it needs ``CREATE MODEL`` on the schema.
+        """
+        from .deploy import register_model
+        from .serving import vllm_version
+
+        inputs = self.inputs
+        params = {
+            "base_model": inputs.base.source,
+            "adapter": inputs.adapter_source.source,
+            "served": f"live LoRA {self.adapter_name}",
+            "vllm": ".".join(map(str, vllm_version() or ())),
+            "max_num_seqs": self.options.max_num_seqs,
+            "workload_type": self.workload_type,
+        }
+        version = register_model(
+            uc_model, self.artifacts, self.entrypoint, params=params, tmp_dir=inputs.work_dir / "tmp"
+        )
+        return Registered(uc_model, version, self.workload_type, self.options.served_model_name, self.adapter_name)
+
 
 @dataclass(frozen=True)
 class Merged:
@@ -182,7 +290,7 @@ class Merged:
         """
         from databricks.sdk import WorkspaceClient
 
-        from .deploy import WORKLOAD_GPU_BYTES, endpoint_workload, register_model
+        from .deploy import endpoint_workload, register_model
         from .serving import ServeOptions, patch_vllm_fp8_expert_scales, prepare_bundle, serving_command
 
         if self.method.startswith("fp8"):
@@ -194,10 +302,7 @@ class Merged:
             raise ValueError(f"No single-GPU endpoint holds the {self.method} merge; serve it with vLLM on more GPUs")
         base = self.record["inputs"]["base"]
         name = served_model_name or Path(base["source"].rstrip("/")).name
-        gpu_bytes = WORKLOAD_GPU_BYTES.get(workload)
-        if gpu_bytes is None:
-            gpu_bytes = WORKLOAD_GPU_BYTES["GPU_XLARGE"]
-            print(f"The GPU memory of {workload} is not known here; sizing vLLM for an 80 GB H100 (GPU_XLARGE)")
+        gpu_bytes = _gpu_bytes(workload)
         options = ServeOptions(name, max_model_len, gpu_memory_utilization=0.95)
         entrypoint, plan = serving_command(bundle, 8080, gpu_bytes, options)
         print(f"Endpoint GPU {workload}: {plan.describe()}")
@@ -223,6 +328,7 @@ class Registered:
     version: str
     workload_type: str
     served_model_name: str
+    adapter_name: str | None = None  # the live adapter's name, if the version serves one
 
     def deploy(self, endpoint: str, *, scale_to_zero: bool = False) -> dict:
         """Create the endpoint, or point it at this version, wait until it answers, and print one answer.
@@ -239,7 +345,17 @@ class Registered:
             client, endpoint, self.model, self.version, self.workload_type, scale_to_zero=scale_to_zero
         )
         print(f"{self.served_model_name}: {query(client, endpoint, 'What is 17 * 83?')}")
+        if self.adapter_name:
+            print(f"{self.adapter_name}: {query(client, endpoint, 'What is 17 * 83?', adapter_name=self.adapter_name)}")
         return state
+
+
+def _gpu_bytes(workload: str) -> int:
+    from .deploy import WORKLOAD_GPU_BYTES
+
+    if workload not in WORKLOAD_GPU_BYTES:
+        print(f"The GPU memory of {workload} is not known here; sizing vLLM for an 80 GB H100 (GPU_XLARGE)")
+    return WORKLOAD_GPU_BYTES.get(workload, WORKLOAD_GPU_BYTES["GPU_XLARGE"])
 
 
 def _in_child(function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
