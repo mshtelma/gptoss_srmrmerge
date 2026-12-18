@@ -27,5 +27,5 @@ command: |-
     --base openai/gpt-oss-120b \
     --adapter /Volumes/main/mshtelma/data/gpt_oss_lora_merge/cuad-r128-adapter \
     --method mr \
-    --output /Volumes/main/mshtelma/data/gpt_oss_lora_merge/cuad-r128-mr \
+    --output /Volumes/main/mshtelma/data/gpt_oss_lora_merge/cuad-r128-mr 
 
